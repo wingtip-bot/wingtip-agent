@@ -10,8 +10,8 @@ lives outside the Hermes source tree:
 
 | Path | What it is |
 | --- | --- |
-| `wingtip_lazy/` | Proxy and control bridge that park idle profiles and bring them back on demand |
-| `image/` | Dockerfile that adds the files above on top of the pinned upstream image |
+| `wingtip_lazy/` | Control code that parks idle profiles and brings them back on demand, using Hermes' own parked-profile marker and control commands |
+| `image/` | Dockerfile over the pinned upstream image. Sets two environment variables so the image supervisor accepts more than about 500 profiles |
 | `bench/` | Scripts and results of the memory, CPU and first-reply measurements |
 | `patches/` | Changes to Hermes Agent itself. Empty today |
 

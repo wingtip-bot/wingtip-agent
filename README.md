@@ -12,9 +12,9 @@ project. It is not affiliated with, sponsored by or endorsed by Nous Research.
 ## How it relates to Hermes Agent
 
 Hermes Agent is used as it is. This repository does not carry a copy of its
-source code and, today, does not change it. It adds a small proxy and a control
-bridge next to an unmodified Hermes, and a Dockerfile that puts them on top of
-a pinned upstream image.
+source code and does not change it. It drives an unmodified Hermes from the
+outside, through Hermes' own parked-profile marker and control commands, and
+has a Dockerfile that builds on a pinned upstream image.
 
 - The exact upstream version is in [`UPSTREAM`](UPSTREAM).
 - What is ours and what is upstream, file by file, is in
@@ -28,7 +28,7 @@ reactivation or the image belong here.
 
 | Path | Contents |
 | --- | --- |
-| `wingtip_lazy/` | Proxy and control bridge for on-demand profiles |
+| `wingtip_lazy/` | Control code that parks and reactivates profiles |
 | `image/` | Dockerfile over the pinned upstream image |
 | `bench/` | Measurements |
 | `patches/` | Patches to Hermes Agent (none) |
