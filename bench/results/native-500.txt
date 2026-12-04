@@ -1,0 +1,229 @@
+== native N=500 image=nousresearch/hermes-agent@sha256:bc79a80fc9cb97521f4380c5d5b2ad88e2469e50fc1d5027339bbb42cc206854 2026-12-04T16:47:49-03:00
+first boot: health_s=374.742664979
+first boot: gateway_running_s=1672.592157175
+warm restart: stop_s=3.672798634 health_s=367.753895625 (from start)
+warm restart: gateway_running_s=1486.819460158
+first p1 turn after running: 200 4.822829 total_s=4.848333031
+idle0 mem: Rss=1756MB Pss=1737MB Anon=1703MB
+Error response from daemon: container 9b0488273d98c3b6f3e504c112280ce8fafa44583b45c9c369dd231ba58490f6 is not running
+(standard_in) 2: syntax error
+(standard_in) 36: syntax error
+idle0 cpu_s_per_min: 188.46 0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+cold p1: load_s=.006610452 turn=000 0.000373 total_s=.033815375
+cold p2: load_s=.008502683 turn=000 0.000388 total_s=.038283146
+cold p3: load_s=.005928017 turn=000 0.000233 total_s=.029452936
+cold p4: load_s=.006235234 turn=000 0.000329 total_s=.033665102
+cold p5: load_s=.004838449 turn=000 0.000332 total_s=.030542646
+cold p6: load_s=.005477277 turn=000 0.000277 total_s=.033878514
+cold p7: load_s=.007090593 turn=000 0.000315 total_s=.036360993
+cold p8: load_s=.004963610 turn=000 0.000243 total_s=.029523630
+cold p9: load_s=.007280496 turn=000 0.000199 total_s=.030623992
+cold p10: load_s=.007344378 turn=000 0.000288 total_s=.033389131
+cold p11: load_s=.005039655 turn=000 0.000217 total_s=.028918436
+cold p12: load_s=.005016709 turn=000 0.000200 total_s=.026028066
+cold p13: load_s=.005176801 turn=000 0.000191 total_s=.025119662
+cold p14: load_s=.006325410 turn=000 0.000183 total_s=.026930349
+cold p15: load_s=.006730769 turn=000 0.000209 total_s=.028527944
+cold p16: load_s=.005668732 turn=000 0.000209 total_s=.026648208
+cold p17: load_s=.006758926 turn=000 0.000326 total_s=.031654362
+cold p18: load_s=.007837104 turn=000 0.000333 total_s=.037897740
+cold p19: load_s=.006467689 turn=000 0.000222 total_s=.031444869
+cold p20: load_s=.007324328 turn=000 0.000188 total_s=.030514998
+warm p1: 000 0.000218
+warm p2: 000 0.000316
+warm p3: 000 0.000205
+warm p4: 000 0.000208
+warm p5: 000 0.000226
+warm p6: 000 0.000212
+warm p7: 000 0.000205
+warm p8: 000 0.000208
+warm p9: 000 0.000213
+warm p10: 000 0.000220
+warm p11: 000 0.000215
+warm p12: 000 0.000218
+warm p13: 000 0.000222
+warm p14: 000 0.000200
+warm p15: 000 0.000243
+warm p16: 000 0.000246
+warm p17: 000 0.000281
+warm p18: 000 0.000187
+warm p19: 000 0.000254
+warm p20: 000 0.000200
+Error response from daemon: No such container: hw-a-native500
+loaded20 mem: 
+Error response from daemon: No such container: hw-a-native500
+Error response from daemon: No such container: hw-a-native500
+(standard_in) 2: syntax error
+(standard_in) 71: syntax error
+Error response from daemon: No such container: hw-a-native500
+Error response from daemon: No such container: hw-a-native500
+(standard_in) 2: syntax error
+(standard_in) 71: syntax error
+loaded20 cpu_s_per_min: 0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0 0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+== done 2026-12-04T17:47:39-03:00

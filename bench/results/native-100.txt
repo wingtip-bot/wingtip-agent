@@ -1,0 +1,51 @@
+== native N=100 image=nousresearch/hermes-agent@sha256:bc79a80fc9cb97521f4380c5d5b2ad88e2469e50fc1d5027339bbb42cc206854 2026-12-04T16:20:56-03:00
+first boot: health_s=83.794399386
+first boot: gateway_running_s=346.178665623
+warm restart: stop_s=3.507336554 health_s=78.397315590 (from start)
+warm restart: gateway_running_s=297.331956411
+first p1 turn after running: 200 5.318456 total_s=5.344545371
+idle0 mem: Rss=628MB Pss=603MB Anon=587MB
+idle0 cpu_s_per_min: 37.54 36.89
+cold p1: load_s=.006812632 turn=200 0.848117 total_s=.885446302
+cold p2: load_s=.005773595 turn=200 1.209235 total_s=1.241290716
+cold p3: load_s=.004903780 turn=200 1.298711 total_s=1.331346922
+cold p4: load_s=.006601085 turn=200 1.202430 total_s=1.234290487
+cold p5: load_s=.005534178 turn=200 1.802132 total_s=1.837602616
+cold p6: load_s=.005735389 turn=200 1.595748 total_s=1.634039660
+cold p7: load_s=.005380013 turn=200 1.203529 total_s=1.235477945
+cold p8: load_s=.005964916 turn=200 1.439539 total_s=1.472249410
+cold p9: load_s=.006664343 turn=200 1.580593 total_s=1.613821110
+cold p10: load_s=.008392241 turn=200 1.979492 total_s=2.015535147
+cold p11: load_s=.007225684 turn=200 2.021192 total_s=2.053324166
+cold p12: load_s=.004546539 turn=200 1.798452 total_s=1.827517084
+cold p13: load_s=.007352445 turn=200 1.331315 total_s=1.364628942
+cold p14: load_s=.005381324 turn=200 1.228385 total_s=1.257463629
+cold p15: load_s=.007865894 turn=200 1.306228 total_s=1.339777093
+cold p16: load_s=.005060705 turn=200 1.067275 total_s=1.099354934
+cold p17: load_s=.007873991 turn=200 1.133227 total_s=1.173134802
+cold p18: load_s=.005319098 turn=200 1.278616 total_s=1.309685770
+cold p19: load_s=.005801583 turn=200 2.679020 total_s=2.712334547
+cold p20: load_s=.006422256 turn=200 1.061372 total_s=1.096708170
+warm p1: 200 0.996523
+warm p2: 200 1.010920
+warm p3: 200 0.833182
+warm p4: 200 0.907830
+warm p5: 200 1.100656
+warm p6: 200 0.890024
+warm p7: 200 0.829970
+warm p8: 200 0.904552
+warm p9: 200 0.849751
+warm p10: 200 0.984119
+warm p11: 200 1.316127
+warm p12: 200 0.905938
+warm p13: 200 0.900647
+warm p14: 200 1.321029
+warm p15: 200 0.784221
+warm p16: 200 1.162772
+warm p17: 200 2.103183
+warm p18: 200 1.704815
+warm p19: 200 1.423841
+warm p20: 200 1.712148
+loaded20 mem: Rss=657MB Pss=632MB Anon=616MB
+loaded20 cpu_s_per_min: 37.23 38.04
+== done 2026-12-04T16:39:42-03:00

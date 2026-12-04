@@ -1,0 +1,10 @@
+round 1 (up to p120): mean_load_s=4.030 after-unload Rss=580MB Pss=555MB Anon=543MB
+round 2 (up to p140): mean_load_s=4.141 after-unload Rss=630MB Pss=605MB Anon=592MB
+round 3 (up to p160): mean_load_s=4.128 after-unload Rss=685MB Pss=660MB Anon=647MB
+round 4 (up to p180): mean_load_s=4.166 after-unload Rss=722MB Pss=697MB Anon=685MB
+round 5 (up to p200): mean_load_s=4.193 after-unload Rss=770MB Pss=745MB Anon=733MB
+round 6 (up to p220): mean_load_s=4.258 after-unload Rss=815MB Pss=791MB Anon=778MB
+same-set round 1 (up to p120): mean_load_s=.843 after-unload Rss=798MB Pss=773MB Anon=760MB
+same-set round 2 (up to p120): mean_load_s=.870 after-unload Rss=805MB Pss=780MB Anon=767MB
+same-set round 3 (up to p120): mean_load_s=.865 after-unload Rss=795MB Pss=770MB Anon=758MB
+same-set round 4 (up to p120): mean_load_s=.855 after-unload Rss=794MB Pss=769MB Anon=756MB

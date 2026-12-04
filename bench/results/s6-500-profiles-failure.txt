@@ -1,0 +1,14 @@
+Stock image, CMD `gateway run` (s6-supervised gateway-default slot), 500 profiles written as files,
+2026-12-04 19:07 UTC (container hw-a-park500, first attempt). Excerpt of `docker logs`:
+
+cont-init: info: running /etc/cont-init.d/02-reconcile-profiles
+cont-init: info: /etc/cont-init.d/02-reconcile-profiles exited 0
+s6-rc: info: service profile-gateways successfully started
+s6-svscan: warning: unable to start supervisor for gateway-p431: too many services
+✗ s6-svc start on 'gateway-default' failed (rc=102): s6-svc: warning: unable to control /run/hermes-service/gateway-default: supervisor not listening
+s6-rc: info: service legacy-services: stopping
+... (container stops; no gateway ever started)
+
+Process census of a 100-profile container under s6 slots: 208 s6-supervise (16.9 MB RSS), 101 s6-log (13.4 MB).
+With HERMES_GATEWAY_NO_SUPERVISE=1 + S6_PROFILE_GATEWAY_SCANDIR=/run/hermes-slots-unwatched + `gateway run --no-supervise`:
+6 s6-supervise, 0 per-profile s6-log, 500 profiles boot in 30 s.

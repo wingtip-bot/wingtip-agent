@@ -1,0 +1,15 @@
+  11.75 s  101 thr  hosted-room-dri
+  11.56 s    4 thr  hermes-gateway_
+   7.13 s    1 thr  hermes
+   1.66 s    1 thr  asyncio_27
+   1.41 s    1 thr  gateway-houseke
+   1.16 s    1 thr  asyncio_31
+   1.15 s    1 thr  asyncio_3
+   1.04 s    1 thr  asyncio_24
+   0.86 s    1 thr  asyncio_25
+   0.58 s    1 thr  cron-scheduler
+   0.50 s    1 thr  asyncio_18
+   0.17 s    2 thr  hermes-sqlite-s
+   0.02 s    1 thr  planned-stop-wa
+   0.02 s    1 thr  gateway-runtime
+   0.02 s    1 thr  asyncio_23

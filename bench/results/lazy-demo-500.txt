@@ -1,0 +1,51 @@
+== lazy demo 2026-12-04T16:50:42-03:00
+state: {"p1": {"idle_s": 9.8, "inflight": 0, "pinned": false}, "p2": {"idle_s": 9.8, "inflight": 0, "pinned": false}, "p3": {"idle_s": 9.8, "inflight": 0, "pinned": false}, "p500": {"idle_s": 9.8, "inflight": 0, "pinned": true}}
+cold(first-ever) p4 via proxy: 200 4.324154
+cold(first-ever) p5 via proxy: 200 5.648239
+cold(first-ever) p6 via proxy: 200 4.846271
+cold(first-ever) p7 via proxy: 200 4.524944
+cold(first-ever) p8 via proxy: 200 4.730657
+cold(first-ever) p9 via proxy: 200 5.095804
+cold(first-ever) p10 via proxy: 200 4.439527
+cold(first-ever) p11 via proxy: 200 5.055934
+cold(first-ever) p12 via proxy: 200 5.266325
+cold(first-ever) p13 via proxy: 200 4.735358
+cold(first-ever) p14 via proxy: 200 4.837990
+cold(first-ever) p15 via proxy: 200 4.865075
+cold(first-ever) p16 via proxy: 200 5.055086
+cold(first-ever) p17 via proxy: 200 6.357575
+cold(first-ever) p18 via proxy: 200 4.883438
+cold(first-ever) p19 via proxy: 200 5.159460
+cold(first-ever) p20 via proxy: 200 4.775324
+warm p1 via proxy: 200 1.047458
+warm p2 via proxy: 200 0.993668
+warm p3 via proxy: 200 1.025591
+warm p4 via proxy: 200 1.146764
+warm p5 via proxy: 200 1.040943
+warm p6 via proxy: 200 0.997350
+warm p7 via proxy: 200 1.021279
+warm p8 via proxy: 200 1.003974
+warm p9 via proxy: 200 0.932415
+warm p10 via proxy: 200 1.056859
+warm p11 via proxy: 200 1.003649
+warm p12 via proxy: 200 1.014096
+warm p13 via proxy: 200 1.019628
+warm p14 via proxy: 200 0.997895
+warm p15 via proxy: 200 0.997910
+warm p16 via proxy: 200 0.983101
+warm p17 via proxy: 200 1.706492
+warm p18 via proxy: 200 0.961363
+warm p19 via proxy: 200 0.948117
+warm p20 via proxy: 200 0.893116
+loaded21 mem: Rss=513MB Pss=490MB Anon=474MB
+loaded21 cpu_s_per_min(45s window): 6.58
+waiting for TTL (120 s idle) ...
+state after TTL: {"p500": {"idle_s": 311.1, "inflight": 0, "pinned": true}}
+after-TTL mem: Rss=441MB Pss=418MB Anon=403MB
+after-TTL cpu_s_per_min: 1.06
+re-cold(state.db exists) p4 via proxy: 200 1.400632
+re-cold(state.db exists) p5 via proxy: 200 1.406240
+re-cold(state.db exists) p6 via proxy: 200 1.268909
+re-cold(state.db exists) p7 via proxy: 200 1.299694
+re-cold(state.db exists) p8 via proxy: 200 1.341099
+== done 2026-12-04T16:56:50-03:00
