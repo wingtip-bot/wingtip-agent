@@ -1,0 +1,6 @@
+# The exact Hermes Agent this repository is built and tested against.
+# Change it only in a commit of its own, together with a refresh of patches/.
+project   = https://github.com/NousResearch/hermes-agent
+version   = 0.23.5
+commit    = a428f534
+image     = nousresearch/hermes-agent@sha256:bc79a80fc9cb97521f4380c5d5b2ad88e2469e50fc1d5027339bbb42cc206854
