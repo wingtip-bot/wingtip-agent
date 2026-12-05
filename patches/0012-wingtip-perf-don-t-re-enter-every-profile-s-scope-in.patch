@@ -1,0 +1,111 @@
+From 4cdaf170598dda5e132813900df374bdb754e442 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:47:34 -0300
+Subject: [PATCH 12/16] wingtip: perf: don't re-enter every profile's scope in
+ the hosted-room watcher
+
+_hosted_room_worker_watcher calls ensure_hosted_service() every second,
+which entered owner_scope() (a full _profile_runtime_scope: config.yaml,
+.env, secret scope, terminal policy) for every served profile before
+finding the service already built and its transport installed. That
+no-op scope entry ran on the event loop and was 12% of a 100-profile
+gateway's idle CPU (sampled profile), plus loop lag that grows with the
+number of profiles.
+
+Check the two prepared markers first and return without entering the
+scope when there is nothing to prepare. A profile whose service or
+transport is missing is prepared under its owner scope exactly as before.
+
+Measured with the previous commit, 100 loaded profiles, idle, 1.5 CPU,
+unprofiled: 0.96 -> 0.44 cores.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gateway/session_hosted_service.py             |  5 +++
+ .../test_hosted_rooms_gateway_import.py       | 32 +++++++++++++++++++
+ tests/gateway/test_session_hosted_service.py  | 16 ++++++++++
+ 3 files changed, 53 insertions(+)
+
+diff --git a/gateway/session_hosted_service.py b/gateway/session_hosted_service.py
+index 254f9c680b..a4c8890b4c 100644
+--- a/gateway/session_hosted_service.py
++++ b/gateway/session_hosted_service.py
+@@ -313,6 +313,11 @@ async def ensure_hosted_service(runner):
+ 
+ 
+ async def _ensure_hosted_service(runner, authority):
++    service = getattr(authority, 'hosted_room_service', None)
++    if service is not None and getattr(service, '_transport_installed', False):
++        # Nothing to prepare: the watcher calls this every second for every served profile, and
++        # entering the owner scope (config, .env, terminal policy) is the whole cost of the call.
++        return
+     with owner_scope(authority):
+         service = getattr(authority, 'hosted_room_service', None)
+         if service is None:
+diff --git a/tests/gateway/test_hosted_rooms_gateway_import.py b/tests/gateway/test_hosted_rooms_gateway_import.py
+index fd1193304a..f5a09431a8 100644
+--- a/tests/gateway/test_hosted_rooms_gateway_import.py
++++ b/tests/gateway/test_hosted_rooms_gateway_import.py
+@@ -120,3 +120,35 @@ def test_gateway_startup_takes_over_the_standalone_rooms(tmp_path, monkeypatch):
+ 
+     assert [r["room_id"] for r in hosted_rooms.list_rooms(storage_handle(tmp_path), placement="profile")] == ["old-room"]
+     assert [b.room_id for b in authority.hosted_room_service.bindings()] == ["old-room"]
++
++
++def test_watcher_tick_leaves_a_prepared_service_unscoped(monkeypatch):
++    """The hosted-room watcher re-ensures every served profile each second on the event loop. A
++    prepared profile has nothing to do, so the tick must not build that profile's runtime scope;
++    a profile whose transport is still missing is prepared under its owner scope as before."""
++    import asyncio
++    from contextlib import contextmanager
++    from types import SimpleNamespace
++    from gateway import session_hosted_service, session_hosted_transport
++
++    scoped = []
++
++    @contextmanager
++    def owner_scope(authority):
++        scoped.append(authority)
++        yield
++
++    monkeypatch.setattr(session_hosted_service, "owner_scope", owner_scope)
++    installed = []
++    monkeypatch.setattr(session_hosted_transport, "install_hosted_transport",
++                        lambda *args, **kwargs: installed.append(args[1]))
++    runner = SimpleNamespace(session_control_server=None)
++    prepared = SimpleNamespace(hosted_room_service=SimpleNamespace(_transport_installed=True, attest=None))
++    pending = SimpleNamespace(hosted_room_service=SimpleNamespace(_transport_installed=False, attest=None))
++
++    asyncio.run(session_hosted_service._ensure_hosted_service(runner, prepared))
++    asyncio.run(session_hosted_service._ensure_hosted_service(runner, pending))
++
++    assert scoped == [pending]
++    assert installed == [pending]
++    assert pending.hosted_room_service._transport_installed is True
+diff --git a/tests/gateway/test_session_hosted_service.py b/tests/gateway/test_session_hosted_service.py
+index 3284fad4f4..849298acb1 100644
+--- a/tests/gateway/test_session_hosted_service.py
++++ b/tests/gateway/test_session_hosted_service.py
+@@ -195,3 +195,19 @@ async def test_service_owning_no_room_never_scans_the_room_table(tmp_path, monke
+         assert [b.room_id for b in service.bindings()] == ['owned']
+         assert scans == [1]
+ 
++
++@pytest.mark.asyncio
++async def test_prepared_service_is_not_prepared_again_under_its_owner_scope(monkeypatch):
++    """The hosted-room watcher re-ensures every served profile each second: one already built with its
++    transport installed costs no profile scope entry (config, .env, terminal policy)."""
++    from gateway import session_hosted_service
++    entered = []
++    monkeypatch.setattr(session_hosted_service, 'owner_scope', lambda authority: entered.append(authority))
++    service = SimpleNamespace(_transport_installed=True)
++    authority = SimpleNamespace(hosted_room_service=service)
++    await session_hosted_service._ensure_hosted_service(SimpleNamespace(), authority)
++    assert entered == [] and authority.hosted_room_service is service
++    service._transport_installed = False
++    with pytest.raises(TypeError):  # the stand-in scope is not a context manager: the scope was entered
++        await session_hosted_service._ensure_hosted_service(SimpleNamespace(), authority)
++    assert entered == [authority]
+-- 
+2.53.0
+

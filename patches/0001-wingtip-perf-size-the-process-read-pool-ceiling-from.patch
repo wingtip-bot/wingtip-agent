@@ -1,0 +1,251 @@
+From c9a5d52c4edd9b7d91c186293f61e7b7e43e53d2 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:30:38 -0300
+Subject: [PATCH 01/16] wingtip: perf: size the process read-pool ceiling from
+ RLIMIT_NOFILE
+
+The process-wide ceiling on pooled read connections was a fixed 24, sized
+for the 256-descriptor soft limit of #98573. A multiplexed gateway with more
+profiles than that (30 in the benchmark) keeps every pool short: nearly each
+read on a profile closes another profile's idle reader to open its own, and
+the fresh connection re-parses the schema before its first statement. In the
+30-profile c20 profile this churn (permit reclaim, close, connect, pragmas,
+schema parse, fd census) was the largest single SQLite cost: ~100 ms CPU per
+turn in _get_read_conn/_close_read_conn alone, plus most of the 82 ms spent
+inside the read statements themselves, and ~1.7 s per idle minute.
+
+The ceiling is now 1/16 of the soft RLIMIT_NOFILE (a WAL reader holds two
+descriptors, so reads take at most 1/8 of the table), never below 24 and
+never above 512, read at each acquire because the gateway raises its soft
+limit after import. At 256 it stays 24, so the #98573 bound is unchanged;
+at the gateway's default floor of 4096 it is 256. The descriptor-headroom
+gate still refuses opens near the limit.
+
+The fd census behind that gate used to list /proc/self/fd (an allocation per
+open descriptor, 6.7 ms per call at c20). Linux 6.2+ reports the count as
+the directory's st_size, so one stat answers it; older kernels report 0 and
+keep the listing.
+
+Tests: the ceiling follows the limit (incl. 256 -> 24), permits follow a
+limit raised after import and refuse an over-release, and 30 warm profiles
+re-read twice open no connection (red on the base: 14 reopened).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ persistence/sqlite/_state/readpool.py         | 65 ++++++++++++++++--
+ .../core/test_holder_read_conn_pool.py        | 68 +++++++++++++++++--
+ 2 files changed, 120 insertions(+), 13 deletions(-)
+
+diff --git a/persistence/sqlite/_state/readpool.py b/persistence/sqlite/_state/readpool.py
+index 1942ff04c2..9a0fdbc038 100644
+--- a/persistence/sqlite/_state/readpool.py
++++ b/persistence/sqlite/_state/readpool.py
+@@ -35,13 +35,22 @@ logger = logging.getLogger("hermes_state")
+ _READ_POOL_MAX = 8
+ 
+ # Ceiling ALIVE in this PROCESS across every state.db (a multiplexed gateway
+-# opens one per profile); three profiles' worth, then readers degrade likewise.
++# opens one per profile): at least three profiles' worth, then readers degrade likewise.
+ # _READ_POOL_MAX bounds one file. A multiplexed gateway serves N profiles from one process and each profile
+ # has its OWN state.db, so a per-file ceiling still lets the descriptor cost grow with the profile count —
+ # the same shape as the per-instance bug, one level out (#98573). Past it, readers on the (N+1)th file
+ # degrade to their writer connection instead of opening descriptors, which is the same trade _READ_POOL_MAX
+ # makes and for the same reason: a slow read path is recoverable, a process-wide EMFILE is not.
+-_READ_POOL_PROCESS_MAX = 24
++_READ_POOL_PROCESS_MIN = 24
++
++# The ceiling grows with the descriptor table: read connections may hold 1/_READ_POOL_FD_SHARE of the soft
++# RLIMIT_NOFILE (a WAL reader holds two descriptors, the database and its -wal), never less than
++# _READ_POOL_PROCESS_MIN and never more than _READ_POOL_PROCESS_CAP. A fixed 24 sized for the 256 a service
++# manager hands out turned a gateway with more profiles than 24 into a pool that closes one profile's idle
++# reader to open another's on nearly every read, re-parsing the schema each time; at 256 the floor still
++# applies, so the #98573 bound is unchanged there.
++_READ_POOL_FD_SHARE = 16
++_READ_POOL_PROCESS_CAP = 512
+ 
+ # Warn past this many store holders on one file in one process (diagnostic:
+ # writer connections cannot be rationed the way read connections can).
+@@ -59,7 +68,6 @@ _FD_HEADROOM_RESERVE = 64
+ # syscall per query (staleness lets through at most the ceiling's worth of opens).
+ _FD_USAGE_CACHE_SECONDS = 0.25
+ 
+-_process_read_permits = threading.BoundedSemaphore(_READ_POOL_PROCESS_MAX)
+ 
+ # Read opens refused for low descriptor headroom — the only visible signal the
+ # guard fires. Guarded by _read_budgets_lock.
+@@ -83,7 +91,16 @@ def _proc_fd_targets(pid: int) -> Iterator[tuple[str, str]]:
+ 
+ def _open_fd_count() -> Optional[int]:
+     """Open descriptors in THIS process; None when unmeasurable (Windows: no fd
+-    dir, correctly inert); -1 when the probe itself hit EMFILE/ENFILE (no headroom)."""
++    dir, correctly inert); -1 when the probe itself hit EMFILE/ENFILE (no headroom).
++    Linux 6.2+ reports the count as the size of /proc/self/fd, one stat instead of
++    listing (and allocating a name for) every descriptor; older kernels report 0 there
++    and fall through to the listing."""
++    try:
++        size = os.stat("/proc/self/fd").st_size
++    except OSError:
++        size = 0
++    if size > 0:
++        return size
+     for fd_dir in ("/proc/self/fd", "/dev/fd"):
+         try:
+             return len(os.listdir(fd_dir))
+@@ -129,6 +146,42 @@ def _fd_headroom_ok() -> bool:
+     return cached >= 0 and (soft - cached) > _FD_HEADROOM_RESERVE
+ 
+ 
++def process_read_ceiling() -> int:
++    """Read connections this process may hold open at once over every database file."""
++    soft = _fd_soft_limit()
++    if soft is None:
++        return _READ_POOL_PROCESS_MIN
++    return max(_READ_POOL_PROCESS_MIN, min(_READ_POOL_PROCESS_CAP, soft // _READ_POOL_FD_SHARE))
++
++
++class _ProcessReadPermits:
++    """Process-wide read-connection permits against ``process_read_ceiling()``, read at each acquire
++    because the soft limit is raised after import (``runtime.nofile_soft_limit``). A lowered limit
++    takes effect as connections close: nothing already open is revoked."""
++
++    def __init__(self) -> None:
++        self._lock = threading.Lock()
++        self._held = 0
++
++    def acquire(self) -> bool:
++        """Take a permit without waiting (a permitless reader degrades to the writer connection)."""
++        ceiling = process_read_ceiling()
++        with self._lock:
++            if self._held >= ceiling:
++                return False
++            self._held += 1
++            return True
++
++    def release(self) -> None:
++        with self._lock:
++            if self._held <= 0:
++                raise ValueError("process read permit released too many times")
++            self._held -= 1
++
++
++_process_read_permits = _ProcessReadPermits()
++
++
+ def _reclaim_idle_read_conn_anywhere() -> bool:
+     """Close one idle read connection on ANY path: the process ceiling is shared
+     across files, so a quiet profile must not hold descriptors a busy one needs."""
+@@ -217,8 +270,8 @@ class _PathReadBudget:
+ 
+     def _acquire_process_permit(self) -> bool:
+         # Another thread may take a freed permit first: legitimate loss, no looping.
+-        return _process_read_permits.acquire(blocking=False) or (
+-            _reclaim_idle_read_conn_anywhere() and _process_read_permits.acquire(blocking=False)
++        return _process_read_permits.acquire() or (
++            _reclaim_idle_read_conn_anywhere() and _process_read_permits.acquire()
+         )
+ 
+     def _acquire_path_permit(self, requester: "StoreHolder") -> bool:
+diff --git a/tests/persistence_sqlite/core/test_holder_read_conn_pool.py b/tests/persistence_sqlite/core/test_holder_read_conn_pool.py
+index 9a8fe54bb8..877d79a75b 100644
+--- a/tests/persistence_sqlite/core/test_holder_read_conn_pool.py
++++ b/tests/persistence_sqlite/core/test_holder_read_conn_pool.py
+@@ -478,10 +478,12 @@ def test_idle_permits_are_reclaimed_from_a_peer_instance(db):
+ 
+ 
+ @pytest.mark.requires_wal
+-def test_peak_is_bounded_across_many_database_files(tmp_path):
++def test_peak_is_bounded_across_many_database_files(tmp_path, monkeypatch):
+     """Read connections must be capped for the PROCESS, not just per file."""
+-    from persistence.sqlite._state.readpool import _READ_POOL_MAX
+-    from persistence.sqlite._state.readpool import _READ_POOL_PROCESS_MAX
++    from persistence.sqlite._state.readpool import _READ_POOL_MAX, _READ_POOL_PROCESS_MIN
++
++    _READ_POOL_PROCESS_MAX = _READ_POOL_PROCESS_MIN
++    monkeypatch.setattr(readpool_module, "process_read_ceiling", lambda: _READ_POOL_PROCESS_MAX)
+ 
+     n_files = (_READ_POOL_PROCESS_MAX // _READ_POOL_MAX) + 2
+     dbs = []
+@@ -521,17 +523,19 @@ def test_peak_is_bounded_across_many_database_files(tmp_path):
+     finally:
+         for d in dbs:
+             d.close()
+-        assert readpool_module._process_read_permits.acquire(blocking=False), (
++        assert readpool_module._process_read_permits.acquire(), (
+             "close() stranded a process permit"
+         )
+         readpool_module._process_read_permits.release()
+ 
+ 
+ @pytest.mark.requires_wal
+-def test_idle_connections_are_reclaimed_across_database_files(tmp_path):
++def test_idle_connections_are_reclaimed_across_database_files(tmp_path, monkeypatch):
+     """A quiet profile's idle connections must not starve the busy one."""
+-    from persistence.sqlite._state.readpool import _READ_POOL_MAX
+-    from persistence.sqlite._state.readpool import _READ_POOL_PROCESS_MAX
++    from persistence.sqlite._state.readpool import _READ_POOL_MAX, _READ_POOL_PROCESS_MIN
++
++    _READ_POOL_PROCESS_MAX = _READ_POOL_PROCESS_MIN
++    monkeypatch.setattr(readpool_module, "process_read_ceiling", lambda: _READ_POOL_PROCESS_MAX)
+ 
+     quiet = []
+     try:
+@@ -557,6 +561,56 @@ def test_idle_connections_are_reclaimed_across_database_files(tmp_path):
+             d.close()
+ 
+ 
++@pytest.mark.parametrize(("soft", "ceiling"), [(None, 24), (256, 24), (1024, 64), (4096, 256), (1 << 20, 512)])
++def test_process_read_ceiling_follows_the_descriptor_limit(monkeypatch, soft, ceiling):
++    """The process ceiling is a share of RLIMIT_NOFILE: the 256 a service manager hands out keeps the
++    #98573 bound, while a raised limit lets a gateway with more profiles than 24 keep one idle reader per
++    profile instead of closing one profile's to open another's on every read."""
++    monkeypatch.setattr(readpool_module, "_fd_soft_limit", lambda: soft)
++    assert readpool_module.process_read_ceiling() == ceiling
++
++
++def test_process_permits_follow_a_limit_raised_after_import(monkeypatch):
++    """The gateway raises its soft limit after this module is imported; permits must see the new ceiling."""
++    permits = readpool_module._ProcessReadPermits()
++    monkeypatch.setattr(readpool_module, "process_read_ceiling", lambda: 2)
++    assert permits.acquire() and permits.acquire()
++    assert not permits.acquire()
++    monkeypatch.setattr(readpool_module, "process_read_ceiling", lambda: 3)
++    assert permits.acquire()
++    for _ in range(3):
++        permits.release()
++    with pytest.raises(ValueError):
++        permits.release()
++
++
++@pytest.mark.requires_wal
++def test_many_profiles_reuse_their_idle_readers_under_a_raised_limit(tmp_path, monkeypatch):
++    """More profiles than the historical ceiling of 24: once each profile has read once, reading
++    them all again opens nothing (no profile's idle reader is closed to make room for another's)."""
++    import hermes_cli.sqlite_safe_read as tracked
++
++    monkeypatch.setattr(readpool_module, "_fd_soft_limit", lambda: 4096)
++    dbs = []
++    try:
++        for i in range(30):
++            d = StoreHolder(tmp_path / f"p{i}" / "state.db")
++            create_session(d, "s1", "cli", model="m")
++            dbs.append(d)
++        for d in dbs:
++            assert get_session(d, "s1") is not None
++        opened = []
++        real_connect = tracked.connect_tracked
++        monkeypatch.setattr(tracked, "connect_tracked", lambda *a, **k: opened.append(a) or real_connect(*a, **k))
++        for _ in range(2):
++            for d in dbs:
++                assert get_session(d, "s1") is not None
++        assert opened == [], f"{len(opened)} read connections reopened across 30 warm profiles"
++    finally:
++        for d in dbs:
++            d.close()
++
++
+ @pytest.mark.requires_wal
+ def test_no_read_connection_is_opened_without_descriptor_headroom(db, monkeypatch):
+     """Low on fds, the read path yields to the rest of the process.
+-- 
+2.53.0
+

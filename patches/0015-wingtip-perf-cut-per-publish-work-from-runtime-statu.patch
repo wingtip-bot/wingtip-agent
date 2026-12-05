@@ -1,0 +1,173 @@
+From 516ad5cdca29bf102c9d6de2595a92733ff61b7b Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 22:31:17 -0300
+Subject: [PATCH 15/16] wingtip: perf: cut per-publish work from runtime-status
+ updates
+
+Each runtime-status publish runs on the caller's thread, usually the
+event loop (~14 per turn, 1.3 ms each, 15.7% of loop CPU at c20 with 30
+profiles). Most of that was work the update never needed:
+
+- _build_pid_record() was rebuilt to re-stamp four fields (kind, pid,
+  argv, start_time). It also resolved the launch home with realpath and
+  read the PID namespace, which an update never writes (the snapshot
+  keeps the values it was seeded with): 2.2% of loop CPU. And the start
+  time was re-read from /proc/<pid>/stat each time (7-8.5%; the loop
+  thread drops and re-takes the GIL around the read).
+- emit_runtime_status_transition() resolved the active profile name
+  (another realpath) and the version before finding nothing had
+  transitioned, which holds for nearly every update: 5.0%.
+
+Re-stamp only the four fields, reading this process's start time once
+per pid (a forked child reads its own; a failed read is retried). It is
+only ever this process's own measurement, never a value from a snapshot
+on disk, since a restarted container commonly reuses the pid with a new
+start time. _build_pid_record (PID files, locks) is unchanged. The
+transition emitter now returns before the lookups when no gateway or
+platform state differs, comparing the same raw fields its event builders
+compare, so an equal view could never have produced an event.
+
+status.py was already over the 2000-line target; the allow comment
+records why these helpers stay beside the snapshot.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ agent/monitoring/gateway_health.py            | 10 ++++++++
+ gateway/status.py                             | 15 ++++++++++-
+ tests/gateway/test_status.py                  | 25 +++++++++++++++++++
+ .../monitoring/test_gateway_health_export.py  | 24 ++++++++++++++++++
+ 4 files changed, 73 insertions(+), 1 deletion(-)
+
+diff --git a/agent/monitoring/gateway_health.py b/agent/monitoring/gateway_health.py
+index 7ffd20764c..b11a2e9db1 100644
+--- a/agent/monitoring/gateway_health.py
++++ b/agent/monitoring/gateway_health.py
+@@ -291,10 +291,20 @@ def _platform_events(
+     return out
+ 
+ 
++def _state_view(runtime: Optional[dict[str, Any]]) -> tuple[Any, dict[str, Any]]:
++    """The raw states the transition builders compare; equal views can produce no event."""
++    return ((runtime or {}).get("gateway_state"),
++            {name: _dict_or_empty(data).get("state") for name, data in _platforms_of(runtime).items()})
++
++
+ def emit_runtime_status_transition(previous: Optional[dict[str, Any]], current: dict[str, Any]) -> None:
+     """Emit immediate content-free gateway events for runtime status changes.  Called by
+     gateway.status.write_runtime_status after persisting; fully fail-open."""
+     try:
++        if _state_view(previous) == _state_view(current):
++            # Most updates (heartbeats, in-flight counts) move no state: skip the profile/version
++            # lookups, which resolve paths on the caller's thread (often the gateway event loop).
++            return
+         ctx = dict(profile=_safe_profile(), version=_safe_version())
+         for ev in _lifecycle_events(previous, current, **ctx) + _platform_events(previous, current, **ctx):
+             emitter.emit(ev)
+diff --git a/gateway/status.py b/gateway/status.py
+index 417e9665b5..76263933d9 100644
+--- a/gateway/status.py
++++ b/gateway/status.py
+@@ -1,3 +1,4 @@
++# health: allow FILE_LINES -- the runtime-status hot-path helpers (re-stamped process identity, in-flight count dedupe) must sit beside the canonical snapshot and lock they use; splitting status.py into a package is a separate refactor
+ """Gateway runtime status helpers: PID/lock/marker files under ``{HERMES_HOME}`` (one set per
+ home/profile) that tell whether the gateway daemon is running."""
+ 
+@@ -790,6 +791,18 @@ def _build_pid_record() -> dict:
+     }
+ 
+ 
++_own_start_time: Optional[tuple[int, int]] = None  # (pid, start time) this process measured itself
++
++
++def _status_process_identity() -> dict:
++    """``_build_pid_record``'s fields a status update re-stamps, without its unused realpath and pidns.
++    The start time is read once per pid, never trusted from disk (a restarted container reuses pids)."""
++    global _own_start_time
++    if _own_start_time is None or _own_start_time[0] != os.getpid() or _own_start_time[1] is None:
++        _own_start_time = (os.getpid(), _get_process_start_time(os.getpid()))
++    return {"pid": os.getpid(), "kind": _GATEWAY_KIND, "argv": _record_argv(), "start_time": _own_start_time[1]}
++
++
+ def _get_code_identity_fields() -> dict[str, Any]:
+     """Code identity of THIS process for ``gateway_state.json`` (restart picked up new code?).
+     Lazy import keeps ``gateway.status`` free of ``hermes_cli`` at import time. Never raises.
+@@ -1102,7 +1115,7 @@ def _prepare_runtime_status_update(
+         # submit() copies again, so the previous snapshot can be handed out as-is.
+         previous_payload = _runtime_status_state
+         payload = copy.deepcopy(previous_payload)
+-        current_record = _build_pid_record()
++        current_record = _status_process_identity()
+         payload.setdefault("platforms", {})
+         if not isinstance(payload["platforms"], dict):
+             payload["platforms"] = {}
+diff --git a/tests/gateway/test_status.py b/tests/gateway/test_status.py
+index 7dec8214c4..7ac147a2d7 100644
+--- a/tests/gateway/test_status.py
++++ b/tests/gateway/test_status.py
+@@ -1472,6 +1472,31 @@ class TestActiveAgentsTurnBoundaryWrite:
+         assert rec["gateway_state"] == "running"
+ 
+ 
++class TestStatusProcessStartTime:
++    """Each publish re-stamps this process's start time (the PID-reuse guard). It is measured once
++    per pid by this process, never inherited from a record on disk that a previous process with the
++    same pid (a restarted container) left behind."""
++
++    def test_start_time_is_read_once_per_pid_and_never_taken_from_disk(self, tmp_path, monkeypatch):
++        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++        (tmp_path / "gateway_state.json").write_text(json.dumps(
++            {"pid": os.getpid(), "start_time": 1, "kind": "hermes-gateway", "gateway_state": "running"}))
++        reads = []
++        monkeypatch.setattr(status, "_own_start_time", None)
++        monkeypatch.setattr(status, "_get_process_start_time", lambda pid: reads.append(pid) or 777)
++
++        status.write_runtime_status(active_agents=1, reload_existing=True)
++        status.publish_runtime_status(active_agents=2)
++        assert status._get_runtime_status_writer().flush(timeout=5.0)
++        assert status.read_runtime_status()["start_time"] == 777
++        own_reads = len(reads)
++
++        monkeypatch.setattr(status.os, "getpid", lambda: 4242)  # a forked child
++        status.publish_runtime_status(active_agents=3)
++        assert reads[own_reads:] == [4242]
++        assert own_reads == 1
++
++
+ class TestGatewayBusyDerivation:
+     """Pure contract for derive_gateway_busy / derive_gateway_drainable — the
+     single shared definition both /api/status and /health/detailed consume."""
+diff --git a/tests/monitoring/test_gateway_health_export.py b/tests/monitoring/test_gateway_health_export.py
+index 97d3a34007..7fdee74d36 100644
+--- a/tests/monitoring/test_gateway_health_export.py
++++ b/tests/monitoring/test_gateway_health_export.py
+@@ -192,3 +192,27 @@ def test_install_id_persists_across_calls(tmp_path, monkeypatch):
+     assert first in (tmp_path / "config.yaml").read_text()
+ 
+ 
++
++
++def test_status_update_without_a_state_change_skips_profile_lookup(monkeypatch):
++    """Most runtime-status updates (heartbeats, in-flight counts) change no state. They emit no
++    transition event, so they must not resolve the profile/version either: the emitter runs on
++    the publishing thread, usually the gateway event loop."""
++    from agent.monitoring import emitter, gateway_health
++
++    lookups, events = [], []
++    monkeypatch.setattr(gateway_health, "_safe_profile", lambda: lookups.append("profile") or "default")
++    monkeypatch.setattr(gateway_health, "_safe_version", lambda: lookups.append("version") or "1.0")
++    monkeypatch.setattr(emitter, "emit", events.append)
++    before = {"gateway_state": "running", "active_agents": 0,
++              "platforms": {"telegram": {"state": "connected", "updated_at": "a"}}}
++
++    gateway_health.emit_runtime_status_transition(
++        before, {**before, "active_agents": 3, "platforms": {"telegram": {"state": "connected", "updated_at": "b"}}})
++    assert lookups == [] and events == []
++
++    gateway_health.emit_runtime_status_transition(before, {**before, "gateway_state": "draining"})
++    gateway_health.emit_runtime_status_transition(
++        before, {**before, "platforms": {"telegram": {"state": "fatal", "error_code": "x"}}})
++    assert [event.name for event in events] == ["gateway.lifecycle", "platform.state_change", "platform.fatal"]
++    assert all(event.profile == "default" for event in events)
+-- 
+2.53.0
+

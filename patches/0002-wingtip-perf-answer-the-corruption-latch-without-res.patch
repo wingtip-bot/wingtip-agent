@@ -1,0 +1,61 @@
+From f76dabf9c4aa161ad90988e58edde1b36429fcf0 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:31:06 -0300
+Subject: [PATCH 02/16] wingtip: perf: answer the corruption latch without
+ resolving the path when empty
+
+Every write (and every probe) asks storage_state(db_path), which resolved
+the path (a realpath walk of every component) before looking it up in the
+latch. The latch is empty in any healthy process, so the answer is "ok"
+whatever the path: 9.4 ms of CPU per turn at c20 in the 30-profile
+benchmark was that resolve, plus its share of the ~276 realpath calls per
+turn. The lookup now returns "ok" before resolving when nothing is latched;
+a latched process resolves exactly as before.
+
+Test: latching one file leaves another ok and any spelling of the latched
+file reads corrupt.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ persistence/sqlite/_state/health.py                    |  3 +++
+ .../core/test_storage_health_latch.py                  | 10 ++++++++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/persistence/sqlite/_state/health.py b/persistence/sqlite/_state/health.py
+index a7cf1a6d15..2e98660daa 100644
+--- a/persistence/sqlite/_state/health.py
++++ b/persistence/sqlite/_state/health.py
+@@ -83,6 +83,9 @@ def note_storage_error(db_path, exc: BaseException) -> bool:
+ def storage_state(db_path) -> str:
+     """``"corrupt"`` once this process has seen structural corruption on *db_path*, else ``"ok"``."""
+     with _lock:
++        if not _corrupt:
++            # Nothing latched: answer without resolving the path, which every write asks for.
++            return STORAGE_OK
+         return STORAGE_CORRUPT if _key(db_path) in _corrupt else STORAGE_OK
+ 
+ 
+diff --git a/tests/persistence_sqlite/core/test_storage_health_latch.py b/tests/persistence_sqlite/core/test_storage_health_latch.py
+index b8af2861d9..9cfb3e1e2d 100644
+--- a/tests/persistence_sqlite/core/test_storage_health_latch.py
++++ b/tests/persistence_sqlite/core/test_storage_health_latch.py
+@@ -72,6 +72,16 @@ class TestLatch:
+         assert note_storage_error(path, sqlite3.DatabaseError("database disk image is malformed")) is True
+         assert storage_state(path) == "corrupt"
+ 
++    def test_latch_is_per_file_whatever_the_spelling(self, tmp_path):
++        """Latching one file leaves every other file ok, and any spelling of the latched file reads corrupt."""
++        damaged, healthy = tmp_path / "a" / "state.db", tmp_path / "b" / "state.db"
++        damaged.parent.mkdir()
++        healthy.parent.mkdir()
++        assert storage_state(damaged) == storage_state(healthy) == "ok"
++        note_storage_error(damaged, sqlite3.DatabaseError("database disk image is malformed"))
++        assert storage_state(tmp_path / "b" / ".." / "a" / "state.db") == "corrupt"
++        assert storage_state(healthy) == "ok"
++
+     def test_not_a_database_is_structural(self):
+         assert is_structural_corruption_error(sqlite3.DatabaseError("file is not a database"))
+ 
+-- 
+2.53.0
+

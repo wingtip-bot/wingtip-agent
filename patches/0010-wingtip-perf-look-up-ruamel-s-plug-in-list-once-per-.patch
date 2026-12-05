@@ -1,0 +1,104 @@
+From d5d3123ce08fc9eee52f93106b80e56123467391 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 22:09:36 -0300
+Subject: [PATCH 10/16] wingtip: perf: look up ruamel's plug-in list once per
+ process
+
+Every hermes_yaml operation (safe_load, safe_dump, the round-trip writer)
+builds its own ruamel YAML instance, and YAML.__init__ calls
+official_plug_ins(), which globs ruamel's package directory for
+*/__plug_in__.py each time: ~63 us per constructor, about as much as
+parsing a small config with the C loader. The perf-pollers profile of a
+profile's first serve found that glob at half of all YAML parse CPU (17% of
+the first serve), and every config.yaml cache miss pays it too.
+
+_YAML keeps per-operation instances (the module's thread rule is unchanged)
+and only memoises that list, which depends on nothing but the installed
+ruamel package. Constructor 63 -> 2.8 us (timeit).
+
+Test: three parse/dump round trips glob ruamel's plug-in directory at most
+once; the YAML contract suite still passes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ hermes_yaml.py            | 23 ++++++++++++++++++++---
+ tests/test_hermes_yaml.py | 17 +++++++++++++++++
+ 2 files changed, 37 insertions(+), 3 deletions(-)
+
+diff --git a/hermes_yaml.py b/hermes_yaml.py
+index 4cd43d3cbd..6d68aa6edb 100644
+--- a/hermes_yaml.py
++++ b/hermes_yaml.py
+@@ -19,8 +19,25 @@ class _Yaml11Resolver(VersionedResolver):
+         return (1, 1)
+ 
+ 
++# ruamel's official plug-in list, looked up once per process (None: not yet).
++_OFFICIAL_PLUG_INS: tuple[str, ...] | None = None
++
++
++class _YAML(YAML):
++    """``YAML`` that looks up ruamel's official plug-ins once per process. Every constructor
++    otherwise lists ruamel's package directory for them (~60 us, as much as parsing a small config
++    with the C loader), and each operation here builds its own instance. The list depends only on
++    the installed ruamel package."""
++
++    def official_plug_ins(self) -> Any:
++        global _OFFICIAL_PLUG_INS
++        if _OFFICIAL_PLUG_INS is None:
++            _OFFICIAL_PLUG_INS = tuple(super().official_plug_ins())
++        return list(_OFFICIAL_PLUG_INS)
++
++
+ def _load(document: str | bytes, *, pure: bool) -> Any:
+-    yaml = YAML(typ="safe", pure=pure)
++    yaml = _YAML(typ="safe", pure=pure)
+     yaml.version = (1, 1)
+     return yaml.load(document)
+ 
+@@ -63,7 +80,7 @@ def safe_dump(
+ ) -> str | None:
+     """Write standard YAML data with readable Unicode and indented block lists."""
+     # The C emitter ignores sequence offsets and escapes astral Unicode.
+-    yaml = YAML(typ="safe", pure=True)
++    yaml = _YAML(typ="safe", pure=True)
+     yaml.Resolver = _Yaml11Resolver
+     yaml.default_flow_style = default_flow_style
+     yaml.allow_unicode = allow_unicode
+@@ -88,7 +105,7 @@ ROUNDTRIP_YAML_WIDTH = 2**31 - 1
+ 
+ def roundtrip_yaml() -> YAML:
+     """Create a fresh comment/quote-preserving editor for user-authored YAML."""
+-    yaml = YAML(typ="rt")
++    yaml = _YAML(typ="rt")
+     yaml.width = ROUNDTRIP_YAML_WIDTH
+     yaml.Resolver = _Yaml11Resolver
+     yaml.preserve_quotes = True
+diff --git a/tests/test_hermes_yaml.py b/tests/test_hermes_yaml.py
+index 1233df9cbb..93a86a6ec3 100644
+--- a/tests/test_hermes_yaml.py
++++ b/tests/test_hermes_yaml.py
+@@ -105,3 +105,20 @@ def test_parallel_calls_do_not_share_parser_or_emitter_state():
+     with pytest.raises(yaml.YAMLError):
+         yaml.safe_dump(object())
+     assert yaml.safe_load(yaml.safe_dump({"healthy": True})) == {"healthy": True}
++
++
++def test_parsing_lists_ruamels_plug_in_directory_at_most_once(monkeypatch):
++    """Each operation builds its own YAML instance; the plug-in directory listing ruamel's
++    constructor does is per process, not per parse (it cost as much as a small parse)."""
++    import glob
++
++    import hermes_yaml
++
++    globs = []
++    real_glob = glob.glob
++    monkeypatch.setattr(glob, "glob", lambda pattern, *a, **kw: globs.append(pattern) or real_glob(pattern, *a, **kw))
++    monkeypatch.setattr(hermes_yaml, "_OFFICIAL_PLUG_INS", None)
++    for _ in range(3):
++        assert hermes_yaml.safe_load("a: yes\nb: [1, 2]\n") == {"a": True, "b": [1, 2]}
++        assert hermes_yaml.safe_load(hermes_yaml.safe_dump({"k": "off"})) == {"k": "off"}
++    assert len([p for p in globs if "__plug_in__" in p]) <= 1
+-- 
+2.53.0
+

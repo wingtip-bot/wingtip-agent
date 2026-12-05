@@ -1,0 +1,163 @@
+From 5e187360f22057e94b4dcc8f49505c7f8344fcf4 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 22:15:15 -0300
+Subject: [PATCH 14/16] wingtip: perf: probe every profile's handoff gate in
+ one executor hop
+
+The handoff watcher ticks every 2 s and, on a multiplex gateway, asked
+each served profile's idle gate (has_pending_handoffs) through its own
+hop to the executor: N loop -> thread -> loop round trips per tick, 50/s
+at 100 profiles, each queued behind whatever else the loop runs. In the
+100-profile idle profile the gates were 20% of idle CPU, almost all of it
+the store read itself (the read-pool cost is fixed separately); the hops
+are what is left.
+
+Probe all profiles in one hop (run_idle_gates.off_loop_gates, replacing
+the one-home off_loop_gate, which had no other caller) and then tick only
+the profiles whose gate said there is work, as before. Every gate still
+fails open; a runner without the executor hop still enters every scope.
+A handoff written after the batch probe is picked up on the next tick,
+within the same 2 s interval as before.
+
+Measured, 100 loaded profiles idle, on top of the read-pool and
+hosted-room fixes: 0.089 -> 0.081 cores (near the noise floor); the hop
+count per tick drops from N+1 to 2.
+
+Test: twelve profiles cost one gate hop per tick and only the profile
+with a pending handoff has its scope entered.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gateway/run_adapters.py                       | 15 +++---
+ gateway/run_idle_gates.py                     | 15 +++---
+ .../test_handoff_watcher_multiprofile.py      | 50 +++++++++++++++++++
+ 3 files changed, 67 insertions(+), 13 deletions(-)
+
+diff --git a/gateway/run_adapters.py b/gateway/run_adapters.py
+index eb0c4c3f54..84afa8e48b 100644
+--- a/gateway/run_adapters.py
++++ b/gateway/run_adapters.py
+@@ -547,7 +547,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
+         → running), re-bind the home channel to the CLI session_id, dispatch a synthetic event, mark
+         ``completed``/``failed``."""
+         from gateway.run import _async_profile_runtime_scope, _reclaim_stale, _resolve_handoff_watch_scopes
+-        from gateway.run_idle_gates import off_loop_gate, profile_has_pending_handoff
++        from gateway.run_idle_gates import off_loop_gates, profile_has_pending_handoff
+         await asyncio.sleep(5)  # let platforms connect before dispatching through them
+         # Does _process_handoff accept the profile argument? Test stand-ins bind a one-arg callable.
+         try:
+@@ -618,11 +618,14 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
+         try:
+             while self._running:
+                 try:
+-                    for profile_name, profile_home in await _resolve_handoff_watch_scopes(self):
+-                        # Idle gate (run_idle_gates): skip the scope entry when the profile's store
+-                        # holds no pending handoff. The root poll (None) is unscoped and stays cheap.
+-                        if profile_home is not None and not await off_loop_gate(
+-                                self, lambda home=profile_home: profile_has_pending_handoff(home)):
++                    scopes = await _resolve_handoff_watch_scopes(self)
++                    # Idle gate (run_idle_gates): skip the scope entry when the profile's store holds no
++                    # pending handoff; every profile is probed in one executor hop. The root poll (None)
++                    # is unscoped and stays cheap.
++                    gated = [home for _name, home in scopes if home is not None]
++                    has_work = dict(zip(gated, await off_loop_gates(self, gated, profile_has_pending_handoff)))
++                    for profile_name, profile_home in scopes:
++                        if profile_home is not None and not has_work[profile_home]:
+                             continue
+                         async with _scope(profile_home):
+                             await _tick(profile_name)
+diff --git a/gateway/run_idle_gates.py b/gateway/run_idle_gates.py
+index e19ba109ba..3ea5934b08 100644
+--- a/gateway/run_idle_gates.py
++++ b/gateway/run_idle_gates.py
+@@ -10,7 +10,7 @@ from __future__ import annotations
+ 
+ import logging
+ from pathlib import Path
+-from typing import Any, Callable, Optional
++from typing import Any, Callable, Optional, Sequence
+ 
+ logger = logging.getLogger("gateway.run")
+ 
+@@ -57,10 +57,11 @@ def profile_has_pending_handoff(profile_home: Path) -> bool:
+     return _gate(profile_home, lambda store: store.coordination.has_pending_handoffs())
+ 
+ 
+-async def off_loop_gate(runner: object, probe: Callable[[], bool]) -> bool:
+-    """Run a sync gate through the runner's executor hop. Runners without one (bare test stand-ins
+-    for the handoff watcher) keep the historical always-enter behaviour."""
++async def off_loop_gates(runner: object, homes: Sequence[Path], gate: Callable[[Path], bool]) -> list[bool]:
++    """``gate(home)`` for every home, in order, in ONE hop through the runner's executor: a poller over N
++    profiles pays one thread hop per tick, not N. Runners without the hop (bare test stand-ins for the
++    handoff watcher) keep the historical always-enter behaviour."""
+     offload = getattr(runner, "_run_in_executor_with_context", None)
+-    if not callable(offload):
+-        return True
+-    return bool(await offload(probe))
++    if not callable(offload) or not homes:
++        return [True] * len(homes)
++    return [bool(found) for found in await offload(lambda: [gate(home) for home in homes])]
+diff --git a/tests/gateway/test_handoff_watcher_multiprofile.py b/tests/gateway/test_handoff_watcher_multiprofile.py
+index 2288eecfb0..8e2b789eee 100644
+--- a/tests/gateway/test_handoff_watcher_multiprofile.py
++++ b/tests/gateway/test_handoff_watcher_multiprofile.py
+@@ -181,6 +181,56 @@ async def test_watcher_gates_profile_scope_on_pending_handoffs(monkeypatch):
+     assert db.polls == 2, "root + the busy profile are polled"
+ 
+ 
++@pytest.mark.asyncio
++async def test_watcher_probes_every_idle_profile_in_one_executor_hop(monkeypatch):
++    """The idle gates of N profiles cost one executor hop per tick, not N, and still answer per profile."""
++    homes = [Path(f"/h/profiles/p{i}") for i in range(12)]
++    monkeypatch.setattr(run, "_handoff_watch_scopes", lambda _r: [(None, None)] + [(h.name, h) for h in homes])
++    from hermes_cli import goals
++    monkeypatch.setattr(goals, "_DB_CACHE", {str(h): _ProbeDB(h == homes[7]) for h in homes})
++    entered = []
++
++    class _SpyScope:
++        def __init__(self, home):
++            self.home = home
++
++        async def __aenter__(self):
++            entered.append(self.home)
++
++        async def __aexit__(self, *exc):
++            return False
++
++    monkeypatch.setattr(run, "_async_profile_runtime_scope", _SpyScope)
++
++    async def _no_sleep(_seconds):
++        return None
++
++    monkeypatch.setattr(run.asyncio, "sleep", _no_sleep)
++    hops = []
++
++    async def _offload(fn, *args):
++        hops.append(fn)
++        return await asyncio.to_thread(fn, *args)
++
++    states = iter([True, False])
++
++    class _OneTick:
++        def __bool__(self):
++            return next(states, False)
++
++    fake = types.SimpleNamespace(persistence=_store(_RecordingDB()), _run_in_executor_with_context=_offload,
++                                 _running=_OneTick())
++
++    async def _process_handoff(row, profile_name=None):
++        return None
++
++    fake._process_handoff = _process_handoff
++    await asyncio.wait_for(run.GatewayRunner._handoff_watcher(fake, interval=0.0), timeout=5)
++    gate_hops = [fn for fn in hops if fn is not run._handoff_watch_scopes]
++    assert len(gate_hops) == 1
++    assert entered == homes + [homes[7]], "startup reclaim enters each home once; the tick only the busy one"
++
++
+ @pytest.mark.asyncio
+ async def test_watcher_enters_profile_scope_for_each_home(monkeypatch):
+     """Each non-root home is polled INSIDE ``_profile_runtime_scope``.
+-- 
+2.53.0
+

@@ -1,0 +1,79 @@
+From 5a72e8c42269289e5903e561e6d05aeeb633fb2a Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:47:34 -0300
+Subject: [PATCH 11/16] wingtip: perf: skip the room scan for a profile that
+ owns no hosted room
+
+Every served profile runs a hosted-room supervisor that asks
+CanonicalHostedRoomService.bindings() every 5 s. bindings() read the owner
+keys and then always listed every room row (list_rooms, with its schema
+step and a second read-pool checkout) only to filter it by those owner
+keys. On a multiplex gateway with 100 idle profiles that second read was
+17% of the process's idle CPU (sampled profile, ~0.17 core).
+
+With no owner key there is nothing the filter could keep, so return ()
+before the room scan. A profile that owns rooms reads exactly as before,
+so a new room is still picked up on the next cycle (or at once through
+wakeup()).
+
+Test: a profile with an unowned room row never calls list_rooms; once it
+owns a room it scans and binds only that room.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gateway/session_hosted_service.py            |  3 +++
+ tests/gateway/test_session_hosted_service.py | 27 ++++++++++++++++++++
+ 2 files changed, 30 insertions(+)
+
+diff --git a/gateway/session_hosted_service.py b/gateway/session_hosted_service.py
+index bbc6d3ef38..254f9c680b 100644
+--- a/gateway/session_hosted_service.py
++++ b/gateway/session_hosted_service.py
+@@ -148,6 +148,9 @@ class CanonicalHostedRoomService(HostedControls, HostedRoomService):
+ 
+     def bindings(self):
+         owned = authority_persistence(self.authority).hosted_rooms.owned_rooms()
++        if not owned:
++            # The supervisor asks every few seconds; a profile that owns no room skips the room scan.
++            return ()
+         return tuple(b for b in super().bindings() if b.room_id in owned)
+ 
+     def _turn_lock(self, profile):
+diff --git a/tests/gateway/test_session_hosted_service.py b/tests/gateway/test_session_hosted_service.py
+index 846cc0661a..3284fad4f4 100644
+--- a/tests/gateway/test_session_hosted_service.py
++++ b/tests/gateway/test_session_hosted_service.py
+@@ -168,3 +168,30 @@ def test_rejected_create_never_leaves_owner_only_reservation(tmp_path, monkeypat
+             assert sorted(raced) == ['ok', 'permission_denied'], raced
+             assert counts() == (5, 5)
+         asyncio.run(probe())
++
++
++@pytest.mark.asyncio
++async def test_service_owning_no_room_never_scans_the_room_table(tmp_path, monkeypatch):
++    """The supervisor asks for bindings every few seconds on every served profile: a profile that
++    owns no room answers from its owner keys alone, even with unowned room rows on disk."""
++    from gateway.session_hosted_service import CanonicalHostedRoomService
++    from gateway.hosted_rooms import create_room, local_authority_gateway_id
++    from tui_gateway import hosted_room_service
++    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
++    with open_persistence(profile_scope(home=tmp_path)) as db:
++        authority = SimpleNamespace(db=db, persistence=storage_handle(tmp_path), profile_id=str(tmp_path), epoch=db.runtime.begin_epoch(instance_id='test'))
++        service = CanonicalHostedRoomService(authority, asyncio.get_running_loop())
++        members = [{'member_id': 'one', 'profile': 'default', 'handle': 'one'},
++                   {'member_id': 'two', 'profile': 'other', 'handle': 'two'}]
++        create_room(db, placement='profile', room_id='unowned', name='unowned',
++                    authority_gateway_id=local_authority_gateway_id(), members=members)
++        real_list_rooms = hosted_room_service.hosted_rooms.list_rooms
++        scans = []
++        monkeypatch.setattr(hosted_room_service.hosted_rooms, 'list_rooms',
++                            lambda *a, **k: scans.append(1) or real_list_rooms(*a, **k))
++        assert service.bindings() == ()
++        assert scans == []
++        service.insert_room(room_id='owned', name='owned', members=members, owner='alice')
++        assert [b.room_id for b in service.bindings()] == ['owned']
++        assert scans == [1]
++
+-- 
+2.53.0
+

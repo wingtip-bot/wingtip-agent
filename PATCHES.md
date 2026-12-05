@@ -2,18 +2,20 @@
 
 The rule of this repository is to change Hermes Agent as little as possible.
 
-## Current state: zero patches
+## Current state: 16 performance patches, all meant for upstream
 
-Hermes Agent runs unmodified, from the upstream image pinned in
-[`UPSTREAM`](UPSTREAM). Everything in this repository is our own code and
-lives outside the Hermes source tree:
+Hermes Agent runs from the upstream image pinned in [`UPSTREAM`](UPSTREAM)
+plus the patches in `patches/`, which only make one gateway process cheaper to
+run with many profiles. None changes behavior; each comes with tests and was
+measured (see "Performance patches" below). The rest of this repository is our
+own code and lives outside the Hermes source tree:
 
 | Path | What it is |
 | --- | --- |
 | `wingtip_lazy/` | Control code that parks idle profiles and brings them back on demand, using Hermes' own parked-profile marker and control commands |
 | `image/` | Dockerfile over the pinned upstream image. Sets two environment variables so the image supervisor accepts more than about 500 profiles |
 | `bench/` | Scripts and results of the memory, CPU and first-reply measurements |
-| `patches/` | Changes to Hermes Agent itself. Empty today |
+| `patches/` | Changes to Hermes Agent itself, applied by `image/Dockerfile` |
 
 No file of Hermes Agent is copied into this repository. The only upstream
 file kept here is its license, in `third_party/hermes-agent/LICENSE`.
@@ -27,9 +29,35 @@ file kept here is its license, in `third_party/hermes-agent/LICENSE`.
    (`0001-wingtip-….patch`). The image build applies them in order and fails
    if one does not apply.
 4. Add a row to the table below.
-5. Add a header comment to every upstream file the patch touches:
-   `# Modified by Wingtip, see wingtip-agent/PATCHES.md`.
+5. Patches meant for upstream carry no Wingtip header comment, so they can be
+   sent as they are; this table is the record of what they touch.
+
+## Performance patches
+
+Written on branch `wingtip-perf` of a clone of upstream at a428f534, tested
+with `scripts/run_tests.sh` (about 33,600 tests in the touched areas: no
+failure that does not also happen on unmodified a428f534).
 
 | Patch | Upstream files touched | Why | Sent upstream? |
 | --- | --- | --- | --- |
-| none | | | |
+| 0001 | persistence/sqlite/_state/readpool.py | Read-pool ceiling was a fixed 24 connections; with more profiles every read closed and reopened a connection. Sized from RLIMIT_NOFILE; fd count by one stat | not yet |
+| 0002 | persistence/sqlite/_state/health.py | Corruption latch resolved the DB path on every write even when empty | not yet |
+| 0003 | persistence/core/health.py, persistence/sqlite/services.py, persistence_assembly.py | store_exists opened a connection per profile per ticker | not yet |
+| 0004 | persistence/sqlite/gateway/_hosted_store.py | Hosted-room schema re-checked on every read; now per holder and schema_version | not yet |
+| 0005 | hermes_cli/config.py | Config cache hits deep-copied ~1,200 nodes | not yet |
+| 0006 | hermes_cli/config_backend.py | config.yaml stat'ed twice per cache check | not yet |
+| 0007 | hermes_constants.py, agent/secret_scope.py, tools/environments/local.py | Launch-home check by two realpaths; now two stats | not yet |
+| 0008 | tools/terminal_scope.py, agent/secret_scope.py, hermes_cli/config_backend.py, hermes_cli/env_loader.py | .env read three times and config twice per scope bind | not yet |
+| 0009 | hermes_cli/managed_scope.py, tools/terminal_scope.py | Whole managed config merged to read one section | not yet |
+| 0010 | hermes_yaml.py | ruamel plug-in directory globbed on every YAML() | not yet |
+| 0011 | gateway/session_hosted_service.py | Room scan for profiles that own no room | not yet |
+| 0012 | gateway/session_hosted_service.py | Hosted-room watcher entered every profile's scope every second | not yet |
+| 0013 | hermes_cli/plugin_catalog.py | 2,686 catalog files re-parsed per profile served | not yet |
+| 0014 | gateway/run_idle_gates.py, gateway/run_adapters.py | One executor hop per profile per handoff tick | not yet |
+| 0015 | gateway/status.py, agent/monitoring/gateway_health.py | Each status publish rebuilt the PID record and resolved names | not yet |
+| 0016 | gateway/status.py, gateway/run_agent_cache.py | ~14 status publishes per turn with an unchanged count | not yet |
+
+Measured together (30 profiles, 1.5 CPU, mock model 1.5 s, base and patched
+interleaved): saturation 1.9 to 3.2 turns/s (+70%); c20 p50 9.5 to 5.7 s; CPU
+per turn 0.63 to 0.41 s; 100 loaded profiles idle 0.97 to 0.11 core and c20
+1.6 to 2.4 turns/s; first serve of a parked profile 4 to 1.5 s.

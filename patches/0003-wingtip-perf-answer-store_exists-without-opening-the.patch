@@ -1,0 +1,162 @@
+From edcf9c605d2e24c2f9b602fc8fd84fbc233cb853 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:36:31 -0300
+Subject: [PATCH 03/16] wingtip: perf: answer store_exists without opening the
+ store
+
+store_exists(scope) asked the readiness probe and compared its detail with
+"not initialized", which the probe answers from the file's existence alone;
+for every existing store the probe then opened a tracked mode=ro connection
+and read sqlite_master just to be discarded. Background tickers (subagent
+auto-resume, orphaned-completion sweeps, ledger checks) ask it for every
+served profile, so with 30 profiles this was 0.85 s of CPU per idle minute
+and ~20 ms per turn at c20, plus a connection open/close each time.
+
+StorageHealth gains initialized(), the probe's own "has a store" answer
+without the read; the SQLite backend answers it from the file and the
+in-memory reference from its namespace, and probe() uses the same answer,
+so the two cannot disagree. The readiness endpoints keep calling probe().
+
+Tests: the health contract pins initialized() against probe() for a missing
+and a written store; store_exists on an existing store opens no connection.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ persistence/core/health.py                       |  4 ++++
+ persistence/sqlite/services.py                   |  9 ++++++++-
+ persistence_assembly.py                          |  5 +++--
+ tests/contracts/_reference/core/health.py        |  6 ++++--
+ .../core/test_storage_health_contract.py         |  2 ++
+ tests/persistence_sqlite/core/test_assembly.py   | 16 ++++++++++++++++
+ 6 files changed, 37 insertions(+), 5 deletions(-)
+
+diff --git a/persistence/core/health.py b/persistence/core/health.py
+index 0954bc9288..050a628eb4 100644
+--- a/persistence/core/health.py
++++ b/persistence/core/health.py
+@@ -31,6 +31,10 @@ class StorageHealth(Protocol):
+         """The latched state of the scope's store; process-local, no store access."""
+         ...
+ 
++    def initialized(self) -> bool:
++        """Whether the scope has a store yet: what ``probe()`` answers with anything but ``"not initialized"``, without its read."""
++        ...
++
+     def probe(self) -> StorageProbe:
+         """Probe readiness: a store that does not exist yet is ``ok`` with ``"not initialized"``; a latched store is ``degraded`` with ``"corrupt"``; otherwise one read that never creates or migrates, whose structural failure latches and reports ``"corrupt"`` and whose other failures report their class name."""
+         ...
+diff --git a/persistence/sqlite/services.py b/persistence/sqlite/services.py
+index f7c42f590f..2ed96a60fc 100644
+--- a/persistence/sqlite/services.py
++++ b/persistence/sqlite/services.py
+@@ -18,12 +18,16 @@ from ._backend import register_repository
+ __all__ = ["SQLiteStorageHealth", "probe_state_db"]
+ 
+ 
++def _initialized(path: Path) -> bool:
++    return path.exists()
++
++
+ def probe_state_db(path: Path) -> StorageProbe:
+     """Read-only schema probe plus the process-wide corruption latch (``persistence.sqlite._state.health``).
+ 
+     The schema read only catches an unreadable header or schema; damage deeper in the file surfaces when a reader
+     or writer touches it, and those publish into the latch."""
+-    if not path.exists():
++    if not _initialized(path):
+         return StorageProbe(status="ok", detail="not initialized")
+     if storage_state(path) == STORAGE_CORRUPT:
+         return StorageProbe(status="degraded", detail=STORAGE_CORRUPT)
+@@ -53,6 +57,9 @@ class SQLiteStorageHealth:
+         corrupt = storage_state(self._path) == STORAGE_CORRUPT
+         return StorageState.CORRUPT if corrupt else StorageState.OK
+ 
++    def initialized(self) -> bool:
++        return _initialized(self._path)
++
+     def probe(self) -> StorageProbe:
+         return probe_state_db(self._path)
+ 
+diff --git a/persistence_assembly.py b/persistence_assembly.py
+index 7bab0d185e..63f48bf7e7 100644
+--- a/persistence_assembly.py
++++ b/persistence_assembly.py
+@@ -308,8 +308,9 @@ def storage_health(scope: ProfileScope) -> StorageHealth:
+ 
+ 
+ def store_exists(scope: ProfileScope) -> bool:
+-    """Whether ``scope`` has a store yet, answered by its readiness probe without opening, creating or migrating it."""
+-    return storage_health(scope).probe().detail != "not initialized"
++    """Whether ``scope`` has a store yet, answered without opening, creating or migrating it. Background tickers ask
++    this for every served profile, so it is not the readiness probe's read: one connection per question per profile."""
++    return storage_health(scope).initialized()
+ 
+ 
+ @contextmanager
+diff --git a/tests/contracts/_reference/core/health.py b/tests/contracts/_reference/core/health.py
+index 3e1b448f9b..61fe3937f4 100644
+--- a/tests/contracts/_reference/core/health.py
++++ b/tests/contracts/_reference/core/health.py
+@@ -21,9 +21,11 @@ class InMemoryStorageHealth:
+     def storage_state(self) -> StorageState:
+         return StorageState.OK
+ 
++    def initialized(self) -> bool:
++        return self._backend.scope_exists(self._backend.scope)
++
+     def probe(self) -> StorageProbe:
+-        scope = self._backend.scope
+-        if not self._backend.scope_exists(scope):
++        if not self.initialized():
+             return StorageProbe(status="ok", detail="not initialized")
+         return StorageProbe(status="ok", detail=None)
+ 
+diff --git a/tests/contracts/core/test_storage_health_contract.py b/tests/contracts/core/test_storage_health_contract.py
+index d1cdbad066..141f8799ab 100644
+--- a/tests/contracts/core/test_storage_health_contract.py
++++ b/tests/contracts/core/test_storage_health_contract.py
+@@ -12,6 +12,7 @@ def test_health_is_the_storage_health_protocol(backend, scope_a):
+ def test_probe_reports_a_missing_store_as_not_initialized_and_never_creates_it(backend, scope_a):
+     store_a = backend.open(scope_a)
+     assert store_a.health.probe() == StorageProbe(status="ok", detail="not initialized")
++    assert store_a.health.initialized() is False
+     assert store_a.health.probe() == StorageProbe(status="ok", detail="not initialized")
+     assert store_a.health.storage_state() is StorageState.OK
+     assert store_a.health.probe() == StorageProbe(status="ok", detail="not initialized")
+@@ -22,5 +23,6 @@ def test_probe_reports_a_written_store_as_healthy(backend, scope_a, scope_b):
+     store_b = backend.open(scope_b)
+     store_a.state_meta.set("probe-key", "value")
+     assert store_a.health.probe() == StorageProbe(status="ok", detail=None)
++    assert store_a.health.initialized() is True and store_b.health.initialized() is False
+     assert store_a.health.storage_state() is StorageState.OK
+     assert store_b.health.probe() == StorageProbe(status="ok", detail="not initialized")
+diff --git a/tests/persistence_sqlite/core/test_assembly.py b/tests/persistence_sqlite/core/test_assembly.py
+index 3fc27bb9f8..fabfccfe8f 100644
+--- a/tests/persistence_sqlite/core/test_assembly.py
++++ b/tests/persistence_sqlite/core/test_assembly.py
+@@ -122,6 +122,22 @@ def test_health_and_location_doors_answer_without_opening_a_store():
+         assert health.probe() == handle.health.probe() == StorageProbe(status="ok", detail=None)
+ 
+ 
++def test_store_exists_answers_without_a_connection(monkeypatch):
++    """Tickers ask store_exists for every served profile; it must not open the store to answer."""
++    import hermes_cli.sqlite_safe_read as tracked
++
++    home = profile_home("zeta")
++    scope = persistence_assembly.profile_scope(home=home)
++    assert persistence_assembly.store_exists(scope) is False
++    with persistence_assembly.open_persistence(scope) as handle:
++        handle.state_meta.set("k", "v")
++    opened = []
++    real_connect = tracked.connect_tracked
++    monkeypatch.setattr(tracked, "connect_tracked", lambda *a, **k: opened.append(a) or real_connect(*a, **k))
++    assert persistence_assembly.store_exists(scope) is True
++    assert opened == []
++
++
+ def test_close_stores_under_sweeps_and_the_handle_reacquires():
+     home = profile_home("epsilon")
+     with persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home)) as handle:
+-- 
+2.53.0
+

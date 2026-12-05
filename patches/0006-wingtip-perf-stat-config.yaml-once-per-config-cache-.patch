@@ -1,0 +1,118 @@
+From 689b1ff16c24699bcdfb4eb6ac0a88e860359d0f Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:41:09 -0300
+Subject: [PATCH 06/16] wingtip: perf: stat config.yaml once per config cache
+ check
+
+config_cache_version() stats config.yaml through config_version() and then
+FileBackend.cache_version() stats it again to decide whether the signature
+is racily fresh, because the version it is handed is an opaque token (a test
+seam can replace config_version with a non-signature token). Every
+load_config()/read_raw_config() cache hit therefore paid two stats; the
+gateway makes ~100 such hits per chat turn (profiled: 31 + 24 ms/turn under
+Path.stat in these two frames at c1).
+
+FileBackend.version now returns its signature as _StatVersion, a tuple
+subclass that compares and hashes as the plain tuple, and cache_version uses
+it directly when it is one; any other token (the seam, another backend) still
+gets a fresh stat. Cache keys, the racy digest rule and the remote backend
+are unchanged. Cache hit: 80 -> 71 us (timeit, 30-profile fixture).
+
+Test: a settled cache hit of load_config_readonly()/read_raw_config_readonly()
+stats config.yaml exactly once (red on the base: 2). The existing same-tick
+rewrite, pinned-mtime replacement and backend-version tests still pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ hermes_cli/config_backend.py                  | 18 ++++++++---
+ .../hermes_cli/test_config_cache_signature.py | 30 +++++++++++++++++++
+ 2 files changed, 44 insertions(+), 4 deletions(-)
+
+diff --git a/hermes_cli/config_backend.py b/hermes_cli/config_backend.py
+index 883156b5b1..3e7c30e978 100644
+--- a/hermes_cli/config_backend.py
++++ b/hermes_cli/config_backend.py
+@@ -192,6 +192,14 @@ def drop_other_access(path: Path) -> None:
+         pass
+ 
+ 
++class _StatVersion(tuple):
++    """A file backend ``version``: the file's own stat signature, marked so ``cache_version`` can
++    take its racy decision from it instead of stat-ing the file a second time. Compares and hashes
++    as the plain signature tuple."""
++
++    __slots__ = ()
++
++
+ class FileBackend:
+     """The user layer is ``<home>/config.yaml`` on local disk."""
+ 
+@@ -203,7 +211,7 @@ class FileBackend:
+     def version_path(path: Path) -> tuple[int, int, int, int]:
+         st = path.stat()  # before the import: a missing file must not need the utils stack (PM runtime)
+         from utils import file_signature
+-        return file_signature(st)
++        return _StatVersion(file_signature(st))
+ 
+     @staticmethod
+     def read_path(path: Path) -> Any:
+@@ -241,13 +249,15 @@ class FileBackend:
+ 
+     def cache_version(self, home: Path, version: tuple[Any, ...]) -> tuple[Any, ...]:
+         # utils.file_cache_version's rule. ``version`` is config_version's opaque token, so the
+-        # racy test takes the file's own signature. A worker whose config is a frozen snapshot
+-        # never opens its profile's config.yaml, so its key stays stat-only.
++        # racy test takes the file's own signature: the token itself when this backend just took
++        # it (one stat per cache check), else a fresh one. A worker whose config is a frozen
++        # snapshot never opens its profile's config.yaml, so its key stays stat-only.
+         from agent.safe_worker_policy import worker_config_snapshot
+         from utils import racy_content_digest
+         if worker_config_snapshot() is not None:
+             return (*version, "")
+-        return (*version, racy_content_digest(self.config_path(home), self.version(home)))
++        signature = version if isinstance(version, _StatVersion) else self.version(home)
++        return (*version, racy_content_digest(self.config_path(home), signature))
+ 
+     def exists(self, home: Path) -> bool:
+         return self.config_path(home).exists()
+diff --git a/tests/hermes_cli/test_config_cache_signature.py b/tests/hermes_cli/test_config_cache_signature.py
+index 7fbd259f44..15ce2199a9 100644
+--- a/tests/hermes_cli/test_config_cache_signature.py
++++ b/tests/hermes_cli/test_config_cache_signature.py
+@@ -30,3 +30,33 @@ def test_load_config_sees_replacement_with_pinned_mtime_and_size(tmp_path):
+         assert config_mod._load_config_impl(want_deepcopy=False) is first  # unchanged file: cache hit
+         _replace_pinning_mtime(cfg, "model:\n  default: bbbb-route\n")
+         assert config_mod.load_config()["model"]["default"] == "bbbb-route"
++
++
++def test_a_settled_cache_hit_stats_config_yaml_once(tmp_path, monkeypatch):
++    """A cache check is one stat of config.yaml: the signature that keys the cache also decides
++    whether the file is racily fresh (a second stat per check was half the per-turn config cost)."""
++    from pathlib import Path
++
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    config_mod._LOAD_CONFIG_CACHE.clear()
++    config_mod._RAW_CONFIG_CACHE.clear()
++    cfg = tmp_path / "config.yaml"
++    cfg.write_text("model:\n  default: aaaa-route\n", encoding="utf-8")
++    settled = cfg.stat().st_mtime_ns - 10_000_000_000
++    os.utime(cfg, ns=(settled, settled))
++    config_mod.load_config_readonly()
++    config_mod.read_raw_config_readonly()
++
++    stats = []
++    real_stat = Path.stat
++
++    def counting_stat(self, *args, **kwargs):
++        if self == cfg:
++            stats.append(self)
++        return real_stat(self, *args, **kwargs)
++
++    monkeypatch.setattr(Path, "stat", counting_stat)
++    for reader in (config_mod.load_config_readonly, config_mod.read_raw_config_readonly):
++        stats.clear()
++        assert reader()["model"]["default"] == "aaaa-route"
++        assert len(stats) == 1, reader.__name__
+-- 
+2.53.0
+

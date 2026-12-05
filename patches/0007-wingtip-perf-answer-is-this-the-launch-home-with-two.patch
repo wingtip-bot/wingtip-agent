@@ -1,0 +1,131 @@
+From 7b97e61624b5495e083285ab6d4b06aa076ebb2c Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:45:45 -0300
+Subject: [PATCH 07/16] wingtip: perf: answer "is this the launch home?" with
+ two stats, not two realpaths
+
+secret_scope._is_process_home and environments.local._is_routed_home
+resolved both the asked home and the launch home on every call. Each
+Path.resolve() is an lstat per path component plus pathlib work (~35 us
+each), and the gateway asks _is_process_home every time it binds a profile
+scope (owner_secret_scope, the bridged allow-all check): 16 ms/turn of
+realpath at c1 in the profile, the largest single realpath caller, most of
+it from the hosted-room supervisor re-binding each served profile.
+
+hermes_constants.leads_to_routing_process_home answers it by device and
+inode of two os.stat() calls, which is "where both paths lead now", the
+identity the callers document (a link pointed elsewhere stops being the
+launch home at the next call; nothing is memoised). While either path
+cannot be stat'ed (a home not created yet) it compares the resolved paths
+exactly as before, and an error there still means "not the launch home".
+The only widened case: two different mount points of the same directory
+(a bind mount of the launch home) now count as the launch home, which is
+the same directory. _is_process_home: 70 -> 12 us; bind_state of a served
+profile: 677 -> 597 us (timeit, 30-profile fixture).
+
+Test: for both decisions, a link to the launch home is the launch home,
+the same link re-pointed at a served profile is routed, and a home that
+does not exist yet is routed. The pinned/mirrored HERMES_HOME tests and the
+secret-scope, terminal-scope, cron and MCP scope suites pass (48 files).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ agent/secret_scope.py                         |  7 ++-----
+ hermes_constants.py                           | 19 +++++++++++++++++++
+ tests/agent/test_serves_routed_profile_pin.py | 16 ++++++++++++++++
+ tools/environments/local.py                   |  7 ++-----
+ 4 files changed, 39 insertions(+), 10 deletions(-)
+
+diff --git a/agent/secret_scope.py b/agent/secret_scope.py
+index 5e8f7fa941..2542657235 100644
+--- a/agent/secret_scope.py
++++ b/agent/secret_scope.py
+@@ -519,11 +519,8 @@ def _is_process_home(hermes_home: Path) -> bool:
+     """Is *hermes_home* the profile this process serves as its own? Same launch-home identity as
+     ``serves_routed_profile()``: a host that mirrors a served profile into ``HERMES_HOME`` would
+     otherwise seed the launch profile's bridged allow-all grant into that profile's scope."""
+-    from hermes_constants import get_routing_process_hermes_home
+-    try:
+-        return Path(hermes_home).resolve() == get_routing_process_hermes_home().resolve()
+-    except OSError:
+-        return False
++    from hermes_constants import leads_to_routing_process_home
++    return leads_to_routing_process_home(hermes_home)
+ 
+ 
+ def refresh_installed_secret_scope(hermes_home: Path) -> bool:
+diff --git a/hermes_constants.py b/hermes_constants.py
+index d24c7ce422..b32159b1ec 100644
+--- a/hermes_constants.py
++++ b/hermes_constants.py
+@@ -299,6 +299,25 @@ def get_routing_process_hermes_home() -> Path:
+     return _expand_hermes_home(pinned) if pinned else get_process_hermes_home()
+ 
+ 
++def leads_to_routing_process_home(path: str | Path) -> bool:
++    """Whether *path* leads, now, to the directory :func:`get_routing_process_hermes_home` names:
++    the launch-home identity every "is this the process's own profile?" decision shares.
++
++    Two stats compared by device and inode answer that the way resolving both paths would, at a
++    fraction of the cost (no lstat of every path component): the gateway asks it each time it
++    binds a profile's scope. While either path cannot be stat'ed (a home not created yet) the
++    resolved paths are compared, as before; an error there means "not the process's home"."""
++    launch = get_routing_process_hermes_home()
++    try:
++        return os.path.samestat(os.stat(path), os.stat(launch))
++    except OSError:
++        pass
++    try:
++        return Path(path).resolve() == launch.resolve()
++    except OSError:
++        return False
++
++
+ # Hermes-managed runtime downloads at the root of a home (GGUF models, llama.cpp runtimes,
+ # managed Node): re-downloadable on demand and routinely tens to hundreds of GB. Shared by
+ # ``hermes backup`` (excludes them) and ``profile create --clone-all`` (skips them from the
+diff --git a/tests/agent/test_serves_routed_profile_pin.py b/tests/agent/test_serves_routed_profile_pin.py
+index 58c2cd8b53..96b36cf071 100644
+--- a/tests/agent/test_serves_routed_profile_pin.py
++++ b/tests/agent/test_serves_routed_profile_pin.py
+@@ -80,3 +80,19 @@ def test_unpinned_or_cleared_pin_keeps_hermes_home_semantics(homes, monkeypatch,
+         assert routed(served) is False
+         hermes_constants.pin_process_hermes_home(launch)
+         hermes_constants.pin_process_hermes_home(None)
++
++
++@pytest.mark.parametrize("decision", ["secret_scope._is_process_home", "environments.local._is_routed_home"])
++def test_launch_home_identity_follows_where_a_link_leads_now(homes, tmp_path, decision):
++    """The identity is where a path leads at the moment of asking: a link to the launch home is
++    the launch home, and stops being it as soon as it is pointed elsewhere; a home that does not
++    exist yet is routed."""
++    launch, served = homes
++    routed = ROUTED[decision]
++    link = tmp_path / "link-home"
++    link.symlink_to(launch, target_is_directory=True)
++    assert routed(link) is False
++    link.unlink()
++    link.symlink_to(served, target_is_directory=True)
++    assert routed(link) is True
++    assert routed(tmp_path / "not-created-yet") is True
+diff --git a/tools/environments/local.py b/tools/environments/local.py
+index 259065c04d..c906ed271e 100644
+--- a/tools/environments/local.py
++++ b/tools/environments/local.py
+@@ -567,11 +567,8 @@ def _is_routed_home(target_home: str | Path) -> bool:
+     Same launch-home identity as ``agent.secret_scope.serves_routed_profile()``: under a host that
+     mirrors the served profile into ``HERMES_HOME``, the live env var names the served home and the
+     launch residue would never be stripped from that profile's child env."""
+-    from hermes_constants import get_routing_process_hermes_home
+-    try:
+-        return Path(target_home).resolve() != get_routing_process_hermes_home().resolve()
+-    except OSError:
+-        return True
++    from hermes_constants import leads_to_routing_process_home
++    return not leads_to_routing_process_home(target_home)
+ 
+ 
+ def strip_launch_profile_env(env: dict, target_home: str | Path | None = None, *, routed: bool | None = None) -> dict:
+-- 
+2.53.0
+

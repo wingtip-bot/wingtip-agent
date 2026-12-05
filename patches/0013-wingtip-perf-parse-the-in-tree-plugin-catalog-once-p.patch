@@ -1,0 +1,131 @@
+From 0264be63eef842771ff16e6ebeaf00a9ec126ad1 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:57:12 -0300
+Subject: [PATCH 13/16] wingtip: perf: parse the in-tree plugin catalog once
+ per process
+
+Serving a profile runs catalog_platforms.recover_in(), which loads the
+plugin catalog (load_catalog_live -> entries_from_live_payload ->
+load_catalog). load_catalog() opened and YAML-parsed every file of the
+in-tree plugin-catalog/ dir (2,686 files) each time, and each parse also
+constructs a ruamel YAML() that globs its plug-in dir. On a multiplex
+gateway that is paid again for every profile served: it was 41% of a
+profile's first serve in a sampled profile.
+
+Keep the parsed mapping of each catalog file keyed by (mtime_ns, size)
+for the life of the process; a file whose stat changed is read again,
+files added or removed are seen on the next call (the directory is still
+listed every time), and a malformed file is not cached so it is read and
+warned about as before. Entries are rebuilt from the mappings on every
+call, so callers still get their own mutable PluginCatalogEntry objects.
+
+Measured, 30 served profiles, unprofiled, serving a parked profile:
+wall 3.8-4.7 s -> 1.5-1.9 s, CPU 4.3-5.1 s -> 1.6-2.3 s per serve.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ hermes_cli/plugin_catalog.py            | 28 ++++++++++++++++-
+ tests/hermes_cli/test_plugin_catalog.py | 42 +++++++++++++++++++++++++
+ 2 files changed, 69 insertions(+), 1 deletion(-)
+
+diff --git a/hermes_cli/plugin_catalog.py b/hermes_cli/plugin_catalog.py
+index 0278f6cb82..459d8bdbb7 100644
+--- a/hermes_cli/plugin_catalog.py
++++ b/hermes_cli/plugin_catalog.py
+@@ -238,16 +238,42 @@ def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]
+     if not root.is_dir():
+         return []
+     entries = []
++    previous = _parsed_catalog_files.get(str(root), {})
++    parsed: dict[str, tuple[tuple[int, int], Any]] = {}
+     for path in sorted(root.glob("*.yaml")):
+         if path.name == "removed.yaml":
+             continue
+-        data = _read_yaml(path)
++        data = _read_catalog_file(path, previous, parsed)
+         entry = entry_from_mapping(data, str(path)) if data is not None else None
+         if entry is not None:
+             entries.append(entry)
++    _parsed_catalog_files[str(root)] = parsed
+     return entries
+ 
+ 
++# Catalog dir -> file name -> ((mtime_ns, size), parsed mapping). The in-tree catalog holds thousands of
++# files and every served profile's first start reads it (``catalog_platforms``): parsing it once per
++# process, not once per profile, is most of a multiplex gateway's first-serve cost. A file whose stat
++# changed is read again; each call builds fresh entries, so no caller shares a mutable entry.
++_parsed_catalog_files: dict[str, dict[str, tuple[tuple[int, int], Any]]] = {}
++
++
++def _read_catalog_file(path: Path, previous: dict, parsed: dict) -> Any:
++    try:
++        st = path.stat()
++    except OSError:
++        return _read_yaml(path)
++    signature = (st.st_mtime_ns, st.st_size)
++    cached = previous.get(path.name)
++    if cached is not None and cached[0] == signature:
++        data = cached[1]
++    else:
++        data = _read_yaml(path)
++    if data is not None:  # a malformed file is read (and warned about) again next time
++        parsed[path.name] = (signature, data)
++    return data
++
++
+ def load_removed_list(catalog_dir: Optional[Path] = None) -> list[RemovedEntry]:
+     """``removed.yaml``'s ``removed:`` list; missing/malformed → empty."""
+     path = (catalog_dir or get_catalog_dir()) / "removed.yaml"
+diff --git a/tests/hermes_cli/test_plugin_catalog.py b/tests/hermes_cli/test_plugin_catalog.py
+index 1cd2d50d1a..54cd67324e 100644
+--- a/tests/hermes_cli/test_plugin_catalog.py
++++ b/tests/hermes_cli/test_plugin_catalog.py
+@@ -509,3 +509,45 @@ def test_load_catalog_cached_merges_like_live_without_network(tmp_path, monkeypa
+     os.utime(cache, (expired, expired))
+     assert pc.load_catalog_cached() is None
+     assert pc.live_cache_signature() is None
++
++
++def test_catalog_files_are_parsed_once_until_they_change(tmp_path, monkeypatch):
++    """Every served profile's first start loads the in-tree catalog (thousands of files): a file is parsed
++    once per process, read again once its stat changes, and a file added or removed is seen at once."""
++    (tmp_path / "a.yaml").write_text(yaml.safe_dump(_entry("alpha")))
++    (tmp_path / "b.yaml").write_text(yaml.safe_dump(_entry("beta")))
++    reads = []
++    real_read = pc._read_yaml
++    monkeypatch.setattr(pc, "_read_yaml", lambda path: reads.append(path.name) or real_read(path))
++    assert [e.name for e in pc.load_catalog(tmp_path)] == ["alpha", "beta"]
++    assert [e.name for e in pc.load_catalog(tmp_path)] == ["alpha", "beta"]
++    assert sorted(reads) == ["a.yaml", "b.yaml"]
++    reads.clear()
++    st = (tmp_path / "a.yaml").stat()
++    (tmp_path / "a.yaml").write_text(yaml.safe_dump(_entry("alpha", description="edited at length")))
++    os.utime(tmp_path / "a.yaml", ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
++    (tmp_path / "b.yaml").unlink()
++    (tmp_path / "c.yaml").write_text(yaml.safe_dump(_entry("gamma")))
++    entries = {e.name: e for e in pc.load_catalog(tmp_path)}
++    assert set(entries) == {"alpha", "gamma"} and entries["alpha"].description == "edited at length"
++    assert sorted(reads) == ["a.yaml", "c.yaml"]
++
++
++def test_cached_catalog_hands_each_caller_its_own_entries(tmp_path):
++    """Entries are mutable dataclasses: one caller changing its list or an entry never reaches the next."""
++    (tmp_path / "a.yaml").write_text(yaml.safe_dump(_entry("alpha")))
++    first = pc.load_catalog(tmp_path)
++    first[0].capabilities.provides_tools.append("leaked")
++    first[0].description = "changed"
++    first.clear()
++    again, = pc.load_catalog(tmp_path)
++    assert again.capabilities.provides_tools == ["t1"] and again.description == "d"
++
++
++def test_malformed_catalog_file_is_read_again_and_still_skipped(tmp_path, monkeypatch):
++    (tmp_path / "bad.yaml").write_text("name: [unclosed\n")
++    reads = []
++    real_read = pc._read_yaml
++    monkeypatch.setattr(pc, "_read_yaml", lambda path: reads.append(path.name) or real_read(path))
++    assert pc.load_catalog(tmp_path) == [] and pc.load_catalog(tmp_path) == []
++    assert reads == ["bad.yaml", "bad.yaml"]
+-- 
+2.53.0
+

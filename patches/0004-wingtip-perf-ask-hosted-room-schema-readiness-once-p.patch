@@ -1,0 +1,183 @@
+From 89db8394fe3a8f2c64fd52a1527b797a6144f392 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:41:30 -0300
+Subject: [PATCH 04/16] wingtip: perf: ask hosted-room schema readiness once
+ per holder and schema version
+
+Every hosted-room read and write on a profile's state.db first ran each
+schema step's ready() check: PRAGMA table_info over every hosted-room
+table, the remote-run primary key, two sqlite_master index lookups and the
+legacy-import marker. The hosted-room supervisor lists every profile's
+rooms every few seconds, so with 30 profiles this was ~42 ms of CPU per
+turn at c20 and ~0.3 s per idle minute, all of it re-confirming a schema
+that had not changed.
+
+A step found ready is now remembered per holder together with the file's
+PRAGMA schema_version, read on the same read connection before the check.
+The next call skips ready() while the version is unchanged. Any DDL on the
+file, from this process or another, moves schema_version and re-asks; a
+replaced or reopened file gets a new holder (the cache is weakly keyed by
+holder), so per-profile isolation and file-replacement handling are
+unchanged. The version is read before ready() runs, so a schema change
+racing the check can only cause an extra re-check, never a stale skip.
+
+Tests: repeated reads skip the check; a DROP INDEX from another connection
+re-checks and the step restores the index; one profile's readiness does not
+skip another's setup.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ persistence/sqlite/gateway/_hosted_store.py   | 32 +++++++-
+ .../gateway/test_hosted_schema_readiness.py   | 80 +++++++++++++++++++
+ 2 files changed, 109 insertions(+), 3 deletions(-)
+ create mode 100644 tests/persistence_sqlite/gateway/test_hosted_schema_readiness.py
+
+diff --git a/persistence/sqlite/gateway/_hosted_store.py b/persistence/sqlite/gateway/_hosted_store.py
+index 82ac271107..6e5b7b5d80 100644
+--- a/persistence/sqlite/gateway/_hosted_store.py
++++ b/persistence/sqlite/gateway/_hosted_store.py
+@@ -9,6 +9,7 @@ from __future__ import annotations
+ 
+ import sqlite3
+ import threading
++import weakref
+ from contextlib import closing
+ from pathlib import Path
+ from typing import Callable, TypeVar
+@@ -51,6 +52,23 @@ def file_identity(path: Path) -> tuple[str, int, int] | None:
+     return str(path.resolve()), info.st_dev, info.st_ino
+ 
+ 
++# holder -> {step: schema_version at which the step's ``ready`` last answered true}. Keyed by the holder, not the
++# path: a replaced or reopened file gets a new holder and is checked again. Any DDL on the file, from this or
++# another process, moves ``schema_version`` and re-asks.
++_ready_steps: "weakref.WeakKeyDictionary[object, dict[SchemaStep, int]]" = weakref.WeakKeyDictionary()
++_ready_steps_guard = threading.Lock()
++
++
++def _ready_at(holder: object, step: SchemaStep) -> int | None:
++    with _ready_steps_guard:
++        return _ready_steps.get(holder, {}).get(step)
++
++
++def _note_ready(holder: object, step: SchemaStep, version: int) -> None:
++    with _ready_steps_guard:
++        _ready_steps.setdefault(holder, {})[step] = version
++
++
+ def _file_lock(path: Path) -> threading.Lock:
+     key = str(path.resolve())
+     with _file_locks_guard:
+@@ -132,12 +150,20 @@ class HostedFiles:
+             raise PermanentStoreError(f"hosted-room write refused: the store handle for {self._store.store_path} is read-only")
+ 
+     def _prepare_profile(self) -> None:
+-        """Run each step that is not current on the profile's ``state.db``, each in its own holder write."""
++        """Run each step that is not current on the profile's ``state.db``, each in its own holder write. A step
++        found current is not asked again on the same holder until the file's schema changes: every hosted-room read
++        (the supervisor polls each profile every few seconds) used to re-read every table's columns."""
+         holder = self._store.holder()
+-        for ready, initialize in self._steps:
++        for step in self._steps:
++            ready, initialize = step
+             with holder._read_ctx_with_timeout(HOSTED_PATIENCE_S) as conn:
++                version = conn.execute("PRAGMA schema_version").fetchone()[0]
++                if _ready_at(holder, step) == version:
++                    continue
+                 current = ready(conn, holder.db_path)
+-            if not current:
++            if current:
++                _note_ready(holder, step, version)
++            else:
+                 holder._execute_write(lambda conn: initialize(conn, holder.db_path), patience_s=HOSTED_PATIENCE_S)
+ 
+     def _hosted_write(self, placement: HostedPlacement, fn: Callable[[sqlite3.Connection], T], *, immediate: bool) -> T:
+diff --git a/tests/persistence_sqlite/gateway/test_hosted_schema_readiness.py b/tests/persistence_sqlite/gateway/test_hosted_schema_readiness.py
+new file mode 100644
+index 0000000000..b20f1acb9c
+--- /dev/null
++++ b/tests/persistence_sqlite/gateway/test_hosted_schema_readiness.py
+@@ -0,0 +1,80 @@
++"""Hosted-room reads ask whether the profile's schema is current once per holder and schema version.
++
++The supervisor lists every profile's rooms every few seconds, and each read used to re-read the columns of every
++hosted-room table first. A step found current is now skipped until the file's ``schema_version`` moves (any DDL,
++from this process or another) or the holder is replaced.
++"""
++
++import sqlite3
++
++import pytest
++
++from gateway import hosted_rooms
++from persistence.sqlite.gateway import _hosted_rooms_schema
++from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401
++
++
++def _create_room(db, room_id="room-1"):
++    hosted_rooms.create_room(
++        db, placement="profile", room_id=room_id, name="Release room",
++        members=[{"profile": "default", "handle": "hermes"}], authority_gateway_id="gateway-a")
++
++
++@pytest.fixture()
++def schema_checks(monkeypatch):
++    calls = []
++    real = _hosted_rooms_schema._schema_is_current
++
++    def counting(conn):
++        calls.append(conn)
++        return real(conn)
++
++    monkeypatch.setattr(_hosted_rooms_schema, "_schema_is_current", counting)
++    return calls
++
++
++def test_a_current_schema_is_not_re_read_on_every_hosted_read(tmp_path, schema_checks):
++    db = storage_handle(tmp_path)
++    _create_room(db)
++    hosted_rooms.list_rooms(db, placement="profile")
++    checked = len(schema_checks)
++    for _ in range(5):
++        assert [row["room_id"] for row in hosted_rooms.list_rooms(db, placement="profile")] == ["room-1"]
++    assert len(schema_checks) == checked
++
++
++def test_a_schema_change_from_another_connection_is_set_up_again(tmp_path, schema_checks):
++    db = storage_handle(tmp_path)
++    _create_room(db)
++    hosted_rooms.list_rooms(db, placement="profile")
++    checked = len(schema_checks)
++
++    # Another process drops an index the schema requires: schema_version moves, so the next read re-checks and
++    # the step's initialize restores it.
++    conn = sqlite3.connect(tmp_path / "state.db")
++    try:
++        conn.execute(f"DROP INDEX {_hosted_rooms_schema._KIND_INDEX}")
++        conn.commit()
++    finally:
++        conn.close()
++
++    assert [row["room_id"] for row in hosted_rooms.list_rooms(db, placement="profile")] == ["room-1"]
++    assert len(schema_checks) > checked
++    conn = sqlite3.connect(tmp_path / "state.db")
++    try:
++        assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
++                            (_hosted_rooms_schema._KIND_INDEX,)).fetchone() is not None
++    finally:
++        conn.close()
++
++
++def test_readiness_of_one_profile_does_not_vouch_for_another(tmp_path, schema_checks):
++    first = storage_handle(tmp_path / "a")
++    _create_room(first)
++    hosted_rooms.list_rooms(first, placement="profile")
++    checked = len(schema_checks)
++
++    # A fresh profile has no hosted-room tables yet: its first read must check (and set up) its own file.
++    second = storage_handle(tmp_path / "b")
++    assert hosted_rooms.list_rooms(second, placement="profile") == []
++    assert len(schema_checks) > checked
+-- 
+2.53.0
+
