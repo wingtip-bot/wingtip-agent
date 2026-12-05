@@ -1,0 +1,197 @@
+From b37da6ea8f812c60ba89a57558af5760cf0cafda Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:05:54 -0300
+Subject: [PATCH 24/33] wingtip: perf: convert session and message rows to
+ dicts in linear time
+
+get_session, the session listings and the transcript loaders turn each
+sqlite3.Row into a dict with dict(row). dict() looks every key up by
+name, and a Row lookup scans the columns case-insensitively, so the
+conversion is quadratic in the column count: ~36 us for one 66-column
+sessions row, more than the query itself (~26 us). The gateway reads a
+session row ~9 times per turn (authority, compression lineage, API
+restore, ended check, model sync, prompt-cache scope...), and every
+transcript load converts each 30-column message row the same way.
+
+sql_common.row_dict zips the row's column names with its values (~5 us
+for the sessions row). A result whose names collide under case folding
+(a JOIN selecting two tables' id) takes dict(row) itself, which keeps the
+Row's first-match value for such a name, and so does anything that is not
+a sqlite3.Row; whether a column shape collides is remembered per shape.
+_session_row_dict, _row_to_message_dict and the compression-lineage child
+walk use it (the walk also converts each candidate once instead of twice).
+
+Test: for plain, aliased, joined (duplicate names) and case-variant
+column shapes, row_dict(row) equals dict(row) in content and key order,
+first call and cached; a plain mapping converts as a mapping. The
+persistence_sqlite and contracts suites pass (544 files).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../sqlite/conversation/_store/compression.py |  3 +-
+ .../sqlite/conversation/_store/core.py        |  4 +-
+ .../sqlite/conversation/_store/messages.py    |  4 +-
+ .../sqlite/conversation/_store/sql_common.py  | 27 +++++++++++++
+ .../conversation_store/test_row_dict.py       | 40 +++++++++++++++++++
+ 5 files changed, 73 insertions(+), 5 deletions(-)
+ create mode 100644 tests/persistence_sqlite/conversation_store/test_row_dict.py
+
+diff --git a/persistence/sqlite/conversation/_store/compression.py b/persistence/sqlite/conversation/_store/compression.py
+index ad8b577dcbe..ec3e571d347 100644
+--- a/persistence/sqlite/conversation/_store/compression.py
++++ b/persistence/sqlite/conversation/_store/compression.py
+@@ -13,6 +13,7 @@ from persistence.sqlite.conversation._store.core import _session_row_dict
+ from persistence.sqlite.conversation._store.messages import _carry_parent_timestamps, _clone_message_rows, _execute_transcript_write, _insert_message_rows, _is_explicit_fork_child_row, _tail_rows_after_watermark
+ from persistence.sqlite.conversation._store.sql_common import (
+     _COMPRESSION_LOCK_ROW_SQL as _LOCK_ROW_SQL, _ENDED_ROW_SQL, _non_continuation_child_sql, _sql_session_last_active,
++    row_dict,
+ )
+ from persistence.sqlite._holder import StoreHolder
+ 
+@@ -738,7 +739,7 @@ def get_compression_lineage(holder: StoreHolder, session_id: str) -> list[str]:
+                 WHERE parent_session_id = ?
+                 ORDER BY started_at ASC
+                 """, (current["id"],))
+-        next_child = next((dict(row) for row in rows if _is_compression_child_row(holder, dict(row))), None)
++        next_child = next((child for child in map(row_dict, rows) if _is_compression_child_row(holder, child)), None)
+         if not next_child or next_child["id"] in seen:
+             break
+         lineage.append(next_child["id"])
+diff --git a/persistence/sqlite/conversation/_store/core.py b/persistence/sqlite/conversation/_store/core.py
+index 1a191a8ed10..2236e9b08c7 100644
+--- a/persistence/sqlite/conversation/_store/core.py
++++ b/persistence/sqlite/conversation/_store/core.py
+@@ -6,7 +6,7 @@ import logging
+ import re
+ import sqlite3
+ from typing import Any
+-from persistence.sqlite.conversation._store.sql_common import escape_like as _escape_like, _placeholders
++from persistence.sqlite.conversation._store.sql_common import escape_like as _escape_like, _placeholders, row_dict
+ from persistence.sqlite._holder import StoreHolder
+ 
+ 
+@@ -126,7 +126,7 @@ def _delete_unreferenced_system_prompts(conn) -> None:
+ 
+ 
+ def _session_row_dict(row: sqlite3.Row) -> dict[str, Any]:
+-    data = dict(row)
++    data = row_dict(row)
+     for column in ("system_prompt", "tool_names"):
+         if f"_{column}_resolved" in data:
+             resolved = data.pop(f"_{column}_resolved")
+diff --git a/persistence/sqlite/conversation/_store/messages.py b/persistence/sqlite/conversation/_store/messages.py
+index f26c533f300..6b67fba5212 100644
+--- a/persistence/sqlite/conversation/_store/messages.py
++++ b/persistence/sqlite/conversation/_store/messages.py
+@@ -16,7 +16,7 @@ from persistence.sqlite._holder import StoreHolder
+ from persistence.sqlite._schema_ddl import (
+     _MERGE_DISPLAY_META, _RESET_END_REASONS, _RESET_END_REASONS_SQL, _legacy_reset_child_sql, _sql_json_extract,
+ )
+-from persistence.sqlite.conversation._store.sql_common import _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _in_one_read, _placeholders
++from persistence.sqlite.conversation._store.sql_common import _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _in_one_read, _placeholders, row_dict
+ from functools import partial
+ from persistence.sqlite.conversation._store.compaction_display import later_tool_copy_ids, not_a_later_tool_copy_sql
+ from persistence.sqlite.conversation._store.core import REACTIONS_METADATA_KEY, _CONTENT_JSON_PREFIX, _CONVERSATION_ROW_COLUMNS
+@@ -1262,7 +1262,7 @@ def _legacy_display_page(holder: StoreHolder, session_id: str, *, active_clause:
+ def _row_to_message_dict(holder: StoreHolder, row, *, warn_context: str, summary_flag: bool) -> dict[str, Any]:
+     """``dict(row)`` with content/tool_calls/display_metadata decoded; *summary_flag* keeps
+     ``_compressed_summary`` only as ``True``."""
+-    msg = dict(row)
++    msg = row_dict(row)
+     msg.pop("display_identity", None)
+     msg.pop("display_order", None)
+     if summary_flag and msg.pop("_compressed_summary", 0):
+diff --git a/persistence/sqlite/conversation/_store/sql_common.py b/persistence/sqlite/conversation/_store/sql_common.py
+index d9968a7c6f1..2a22c1a6c0d 100644
+--- a/persistence/sqlite/conversation/_store/sql_common.py
++++ b/persistence/sqlite/conversation/_store/sql_common.py
+@@ -3,6 +3,9 @@
+ 
+ from __future__ import annotations
+ 
++import sqlite3
++from typing import Any
++
+ from persistence.conversation.messages import QUEUED_PROMPT_METADATA_KEY
+ from persistence.sqlite._schema_ddl import _BRANCH_CHILD_SQL, _RESET_CHILD_SQL, _sql_json_extract, _sql_literal
+ from persistence.sqlite.conversation._store.rules import (
+@@ -23,6 +26,30 @@ _PREVIEW_HEAD_CHARS = 63
+ _PREVIEW_SCAFFOLD_WINDOW = 400
+ 
+ 
++# Column-name tuples seen by ``row_dict``, mapped to whether every name is distinct under any case
++# folding (one entry per distinct SELECT shape; bounded in case a caller builds column lists).
++_DISTINCT_COLUMNS: dict[tuple[str, ...], bool] = {}
++_DISTINCT_COLUMNS_MAX = 512
++
++
++def row_dict(row: Any) -> dict[str, Any]:
++    """``dict(row)`` for a ``sqlite3.Row``, without its quadratic cost: ``dict()`` looks up every
++    key by name, and a Row lookup scans the columns case-insensitively, so a 66-column ``sessions``
++    row cost ~36 us to convert (~5 us zipped). A result whose column names collide when case is
++    folded takes ``dict(row)`` itself, which keeps the Row's first-match value for such a name, and
++    so does anything that is not a Row (a mapping some callers pass instead)."""
++    if type(row) is not sqlite3.Row:
++        return dict(row)
++    names = tuple(row.keys())
++    distinct = _DISTINCT_COLUMNS.get(names)
++    if distinct is None:
++        distinct = len({name.lower() for name in names}) == len(names)
++        if len(_DISTINCT_COLUMNS) >= _DISTINCT_COLUMNS_MAX:
++            _DISTINCT_COLUMNS.clear()
++        _DISTINCT_COLUMNS[names] = distinct
++    return dict(zip(names, row)) if distinct else dict(row)
++
++
+ def escape_like(text: str) -> str:
+     """Escape LIKE wildcards (``%``, ``_``) so derived text matches literally; pair with ``ESCAPE '\\'``.
+     ``_`` is common in branch names/titles/paths and a substring match must not silently widen."""
+diff --git a/tests/persistence_sqlite/conversation_store/test_row_dict.py b/tests/persistence_sqlite/conversation_store/test_row_dict.py
+new file mode 100644
+index 00000000000..96735582327
+--- /dev/null
++++ b/tests/persistence_sqlite/conversation_store/test_row_dict.py
+@@ -0,0 +1,40 @@
++"""``row_dict`` converts a ``sqlite3.Row`` exactly as ``dict(row)`` does, for every column-name shape."""
++
++from __future__ import annotations
++
++import sqlite3
++
++import pytest
++
++from persistence.sqlite.conversation._store.sql_common import row_dict
++
++
++@pytest.fixture
++def conn():
++    conn = sqlite3.connect(":memory:")
++    conn.row_factory = sqlite3.Row
++    conn.execute("CREATE TABLE a (id TEXT, n INTEGER, blob BLOB, x REAL)")
++    conn.execute("CREATE TABLE b (id TEXT, a_id TEXT, n INTEGER)")
++    conn.execute("INSERT INTO a VALUES ('a1', 1, x'00ff', NULL)")
++    conn.execute("INSERT INTO b VALUES ('b1', 'a1', 2)")
++    yield conn
++    conn.close()
++
++
++@pytest.mark.parametrize("sql", [
++    "SELECT * FROM a",
++    "SELECT a.*, 'extra' AS _extra_resolved FROM a",
++    "SELECT * FROM a JOIN b ON b.a_id = a.id",  # id and n twice: the Row answers the first
++    "SELECT a.id AS Name, b.id AS name FROM a JOIN b ON b.a_id = a.id",  # one name, two cases
++    "SELECT 1",
++])
++def test_row_dict_is_dict_of_the_row(conn, sql):
++    for _ in range(2):  # the first call learns the column shape, the second reuses it
++        row = conn.execute(sql).fetchone()
++        assert row_dict(row) == dict(row)
++        assert list(row_dict(row)) == list(dict(row))
++
++
++def test_a_mapping_converts_as_a_mapping():
++    mapping = {"id": "m1", "content": "again"}
++    assert row_dict(mapping) == mapping and row_dict(mapping) is not mapping
+-- 
+2.53.0
+

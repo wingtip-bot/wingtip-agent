@@ -1,0 +1,183 @@
+From b41faa4095c124bd6f8dc34d6011f44aa11f069f Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 12:42:50 -0300
+Subject: [PATCH 18/33] wingtip: perf: resolve a profile scope's folder once
+ while its path leads there
+
+ProfileScope resolves its folder when built, and persistence_assembly
+profile_scope resolved the target once more just before building one. The
+gateway builds a scope for every persistence open (session lookups, the
+transcript, the turn's message count, route transitions): 23 scopes per
+turn on the 30-profile gateway at 20 concurrent turns, 12 ms/turn of
+realpath in those two resolves, each an lstat per path component.
+
+persistence.core.context.canonical_dir keeps the answer per absolute path
+text with the (device, inode) the path led to, and reuses it only while
+the path still leads to that directory: one stat for a path that is its
+own canonical spelling, a second one otherwise to check the remembered
+target still is that directory. A scope built after a link on the path is
+re-pointed, or after the folder was renamed and the link followed it,
+names the new folder, as before. A folder not on disk is never
+remembered. The one answer that can differ from a fresh resolve: a
+directory that kept its identity and its old spelling but gained a new
+canonical one (a parent moved and linked back) keeps the remembered
+spelling, as scopes already built do. profile_scope now resolves through
+the same function. ProfileScope(): 28 -> 11 us; profile_scope(): 220 ->
+180 us (timeit, 30-profile fixture).
+
+Test: contract cases for a folder renamed with its link moved after it,
+and a canonical folder replaced in place by a link to another one; the
+existing re-point contract still holds. tests/contracts (180 files) pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ persistence/core/context.py                   | 57 +++++++++++++++++--
+ persistence_assembly.py                       |  3 +-
+ .../core/test_profile_scope_contract.py       | 22 +++++++
+ 3 files changed, 76 insertions(+), 6 deletions(-)
+
+diff --git a/persistence/core/context.py b/persistence/core/context.py
+index 6f8cc886b92..55ff432ee1d 100644
+--- a/persistence/core/context.py
++++ b/persistence/core/context.py
+@@ -6,14 +6,60 @@
+ from __future__ import annotations
+ 
+ import os
++import threading
+ from dataclasses import dataclass, field
+ from pathlib import Path
+ 
+-__all__ = ["ProfileScope", "canonical_home_key"]
++__all__ = ["ProfileScope", "canonical_dir", "canonical_home_key"]
+ 
++# Resolved folders by absolute path text, each with the (st_dev, st_ino) the path led to when it was
++# resolved. The gateway builds scopes many times per turn and a resolve costs an lstat per path
++# component; a remembered answer is reused only while the path still leads to that same directory
++# (one stat; a second for a path that is not its own canonical form, to check the remembered target
++# still is that directory), so a scope built after a symlink on the path is repointed names the new
++# target. A folder not on disk is never remembered. The one answer that can differ from a fresh
++# resolve: a directory that kept its identity and its old spelling but gained a new canonical one
++# (a parent moved and linked back to where it was) keeps the remembered spelling, as built scopes do.
++_RESOLVED: dict[str, tuple[Path, int, int]] = {}
++_RESOLVED_MAX = 1024
++_RESOLVED_LOCK = threading.Lock()
+ 
+-def _canonical_dir(path: Path) -> Path:
++
++def canonical_dir(path: Path) -> Path:
++    """*path*'s folder by the ``hermes_constants.hermes_home_key`` rule: ``expanduser``, strict ``resolve`` with a
++    lenient fallback for a folder not on disk yet. Re-checked against the disk on every call (see ``_RESOLVED``)."""
+     expanded = Path(path).expanduser()
++    key = os.fspath(expanded)
++    try:
++        st = os.stat(key) if os.path.isabs(key) else None
++    except (OSError, ValueError):
++        st = None
++    if st is None:
++        return _resolve(expanded)
++    hit = _RESOLVED.get(key)
++    if hit is not None and hit[1:] == (st.st_dev, st.st_ino):
++        if os.fspath(hit[0]) == key:
++            return hit[0]
++        try:
++            if os.path.samestat(os.stat(hit[0]), st):
++                return hit[0]
++        except OSError:
++            pass
++    resolved = _resolve(expanded)
++    try:
++        # Remember it only if the path did not move while it was resolved.
++        if not os.path.samestat(os.stat(resolved), st):
++            return resolved
++    except OSError:
++        return resolved
++    with _RESOLVED_LOCK:
++        if len(_RESOLVED) >= _RESOLVED_MAX:
++            _RESOLVED.clear()
++        _RESOLVED[key] = (resolved, st.st_dev, st.st_ino)
++    return resolved
++
++
++def _resolve(expanded: Path) -> Path:
+     try:
+         return expanded.resolve(strict=True)
+     except OSError:
+@@ -21,8 +67,9 @@ def _canonical_dir(path: Path) -> Path:
+ 
+ 
+ def canonical_home_key(path: Path) -> str:
+-    """The canonical store key of a profile home: the ``hermes_constants.hermes_home_key`` rule without its memo."""
+-    return os.path.normcase(str(_canonical_dir(path)))
++    """The canonical store key of a profile home: the ``hermes_constants.hermes_home_key`` rule, re-checked on every
++    call (that function's memo never is)."""
++    return os.path.normcase(str(canonical_dir(path)))
+ 
+ 
+ @dataclass(frozen=True, slots=True, eq=False)
+@@ -38,7 +85,7 @@ class ProfileScope:
+             raise ValueError("ProfileScope.profile_dir must be non-empty")
+         if not self.name:
+             raise ValueError("ProfileScope.name must be non-empty")
+-        object.__setattr__(self, "profile_dir", _canonical_dir(self.profile_dir))
++        object.__setattr__(self, "profile_dir", canonical_dir(self.profile_dir))
+         object.__setattr__(self, "hermes_home_key", os.path.normcase(str(self.profile_dir)))
+ 
+     def __eq__(self, other: object) -> bool:
+diff --git a/persistence_assembly.py b/persistence_assembly.py
+index 63f48bf7e7e..8747bc5e9e4 100644
+--- a/persistence_assembly.py
++++ b/persistence_assembly.py
+@@ -24,6 +24,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional
+ from persistence import ProfileScope, StorageHealth
+ from persistence.core.admin import PHYSICAL_ADMIN, AdminUnsupported, ProfileRepairAdmin, StoreAdmin
+ from persistence.core.backend import PersistenceStore
++from persistence.core.context import canonical_dir
+ 
+ __all__ = [
+     "Persistence",
+@@ -113,7 +114,7 @@ def profile_scope(profile: Optional[str] = None, *, home: Optional[Path] = None)
+         target = get_default_hermes_root()
+     else:
+         target = get_hermes_home()
+-    canonical = target.expanduser().resolve(strict=False)
++    canonical = canonical_dir(target)
+     name = profile_name_for_home(canonical)
+     if name is not None and name != "default" and (named_profile_home(canonical) or canonical) == canonical:
+         return ProfileScope(profile_dir=canonical, name=name)
+diff --git a/tests/contracts/core/test_profile_scope_contract.py b/tests/contracts/core/test_profile_scope_contract.py
+index bf27e951611..8ca2790cbad 100644
+--- a/tests/contracts/core/test_profile_scope_contract.py
++++ b/tests/contracts/core/test_profile_scope_contract.py
+@@ -58,6 +58,28 @@ def test_a_scope_keeps_the_folder_it_resolved_when_its_symlink_is_repointed(tmp_
+     assert rebuilt != scope
+ 
+ 
++def test_each_scope_built_through_a_link_names_where_it_leads_then(tmp_path):
++    home_a = tmp_path / "profiles" / "a"
++    home_a.mkdir(parents=True)
++    link = tmp_path / "active-home"
++    link.symlink_to(home_a, target_is_directory=True)
++    assert ProfileScope(profile_dir=link, name="active").profile_dir == home_a.resolve()
++    # CONTRACT: the folder renamed and the link moved after it: the next scope names the folder's new path.
++    renamed = tmp_path / "profiles" / "renamed"
++    home_a.rename(renamed)
++    link.unlink()
++    link.symlink_to(renamed, target_is_directory=True)
++    assert ProfileScope(profile_dir=link, name="active").profile_dir == renamed.resolve()
++    assert ProfileScope(profile_dir=renamed, name="active").profile_dir == renamed.resolve()
++    # CONTRACT: a folder replaced in place by a link to another folder: the next scope names that folder.
++    other = tmp_path / "profiles" / "other"
++    other.mkdir()
++    renamed.rmdir()
++    renamed.symlink_to(other, target_is_directory=True)
++    assert ProfileScope(profile_dir=renamed, name="active").profile_dir == other.resolve()
++    assert canonical_home_key(link) == os.path.normcase(str(other.resolve()))
++
++
+ def test_a_folder_not_on_disk_gets_its_lenient_key(tmp_path):
+     missing = tmp_path / "not-yet" / ".." / "later"
+     # CONTRACT: a home that does not exist yet resolves leniently, before the folder is created.
+-- 
+2.53.0
+

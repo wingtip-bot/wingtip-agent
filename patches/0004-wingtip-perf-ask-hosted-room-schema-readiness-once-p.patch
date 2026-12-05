@@ -1,7 +1,7 @@
 From 89db8394fe3a8f2c64fd52a1527b797a6144f392 Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 21:41:30 -0300
-Subject: [PATCH 04/16] wingtip: perf: ask hosted-room schema readiness once
+Subject: [PATCH 04/33] wingtip: perf: ask hosted-room schema readiness once
  per holder and schema version
 
 Every hosted-room read and write on a profile's state.db first ran each
@@ -33,7 +33,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 tests/persistence_sqlite/gateway/test_hosted_schema_readiness.py
 
 diff --git a/persistence/sqlite/gateway/_hosted_store.py b/persistence/sqlite/gateway/_hosted_store.py
-index 82ac271107..6e5b7b5d80 100644
+index 82ac2711077..6e5b7b5d802 100644
 --- a/persistence/sqlite/gateway/_hosted_store.py
 +++ b/persistence/sqlite/gateway/_hosted_store.py
 @@ -9,6 +9,7 @@ from __future__ import annotations
@@ -94,7 +94,7 @@ index 82ac271107..6e5b7b5d80 100644
      def _hosted_write(self, placement: HostedPlacement, fn: Callable[[sqlite3.Connection], T], *, immediate: bool) -> T:
 diff --git a/tests/persistence_sqlite/gateway/test_hosted_schema_readiness.py b/tests/persistence_sqlite/gateway/test_hosted_schema_readiness.py
 new file mode 100644
-index 0000000000..b20f1acb9c
+index 00000000000..b20f1acb9cd
 --- /dev/null
 +++ b/tests/persistence_sqlite/gateway/test_hosted_schema_readiness.py
 @@ -0,0 +1,80 @@

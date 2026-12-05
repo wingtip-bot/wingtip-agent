@@ -1,0 +1,55 @@
+From 45abdf6d60b292454e94dd3d6e9f0af5185a7d48 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:24:48 -0300
+Subject: [PATCH 31/33] wingtip: perf: check the durable session row's presence
+ with its list row
+
+admit_durable_turn_lease asks, after admitting each turn's lease, whether
+the session row exists in the durable store, and answered with
+store.sessions.get: a token-count flush and the full row JOINed twice to
+system_prompts (the resolved system prompt and tool list, 26 KB of
+overflow pages on the 30-profile fixture), once per turn, to test for
+None. sessions.list_row answers the same presence from the sessions row
+alone (~95 -> ~10 us on a local copy of the fixture's state.db). A read
+that fails still answers None ("unknown"), and the legacy session_db
+path is unchanged.
+
+Test: the turn-lease suites pass (10 files); the owner-path stub store
+now also offers list_row.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ agent/turn_facade_lease.py            | 3 ++-
+ tests/agent/test_turn_facade_lease.py | 2 +-
+ 2 files changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/agent/turn_facade_lease.py b/agent/turn_facade_lease.py
+index 07b8ea4292a..1777d724482 100644
+--- a/agent/turn_facade_lease.py
++++ b/agent/turn_facade_lease.py
+@@ -301,7 +301,8 @@ def _committed_lease_expiry(db, store, session_id: str, holder: str, floor: floa
+ def _durable_session_exists(db, store, session_id: str) -> Optional[bool]:
+     """True / False when the row read answered; None when it failed and the state is unknown."""
+     try:
+-        return (store.sessions.get(session_id) if store is not None else db.get_session(session_id)) is not None
++        # The list row answers presence without the full row's prompt/tool-list JOIN.
++        return (store.sessions.list_row(session_id) if store is not None else db.get_session(session_id)) is not None
+     except Exception:
+         # A locked / non-WAL read proves neither presence nor absence: the read returns None (it
+         # does not raise) when the row is missing. See #84234.
+diff --git a/tests/agent/test_turn_facade_lease.py b/tests/agent/test_turn_facade_lease.py
+index c3b4bb61d03..c6cbd8efd14 100644
+--- a/tests/agent/test_turn_facade_lease.py
++++ b/tests/agent/test_turn_facade_lease.py
+@@ -53,7 +53,7 @@ def _handle(db):
+             release_turn_lease=lambda *, session_id, holder: db.release_session_turn_lease(session_id, holder),
+             turn_lease_expires_at=lambda *, session_id, holder: None,
+         ),
+-        sessions=SimpleNamespace(get=db.get_session),
++        sessions=SimpleNamespace(get=db.get_session, list_row=db.get_session),
+     )
+ 
+ 
+-- 
+2.53.0
+

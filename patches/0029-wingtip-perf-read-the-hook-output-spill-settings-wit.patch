@@ -1,0 +1,87 @@
+From 47ec711bffdab79ea63809e7542a23ff193f718f Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:18:35 -0300
+Subject: [PATCH 29/33] wingtip: perf: read the hook-output spill settings
+ without copying the config
+
+get_spill_config runs for every API call's pre-LLM hook context (and for
+memory-provider output) and read hooks.output_spill through load_config(),
+which hands out a private copy of the whole merged config tree (~250
+nodes, ~250 us here) so callers may mutate it. get_spill_config only
+reads five scalars out of that section and returns a dict of its own, so
+it now reads through load_config_readonly(), the shared cached tree, and
+never writes to it. 3.2 ms/turn of config loading in the 30-profile
+gateway profile at 20 concurrent turns.
+
+Test: the settings come from the profile's config.yaml, and mutating the
+returned dict changes neither the next read nor the cached config. The
+two unit tests that stubbed load_config now stub load_config_readonly.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/tools/test_hook_output_spill.py | 22 ++++++++++++++++++++--
+ tools/hook_output_spill.py            |  4 ++--
+ 2 files changed, 22 insertions(+), 4 deletions(-)
+
+diff --git a/tests/tools/test_hook_output_spill.py b/tests/tools/test_hook_output_spill.py
+index f9d38569fca..5e16b258833 100644
+--- a/tests/tools/test_hook_output_spill.py
++++ b/tests/tools/test_hook_output_spill.py
+@@ -13,7 +13,7 @@ from tools import hook_output_spill as hos
+ 
+ class GetSpillConfigTests(unittest.TestCase):
+     def test_defaults_when_no_config(self):
+-        with patch("hermes_cli.config.load_config", return_value={}):
++        with patch("hermes_cli.config.load_config_readonly", return_value={}):
+             cfg = hos.get_spill_config()
+         self.assertTrue(cfg["enabled"])
+         self.assertEqual(cfg["max_chars"], hos.DEFAULT_MAX_CHARS)
+@@ -23,7 +23,7 @@ class GetSpillConfigTests(unittest.TestCase):
+ 
+ 
+     def test_load_config_exception_is_swallowed(self):
+-        with patch("hermes_cli.config.load_config", side_effect=RuntimeError("bad")):
++        with patch("hermes_cli.config.load_config_readonly", side_effect=RuntimeError("bad")):
+             cfg = hos.get_spill_config()
+         self.assertEqual(cfg["max_chars"], hos.DEFAULT_MAX_CHARS)
+         self.assertTrue(cfg["enabled"])
+@@ -76,3 +76,21 @@ class SpillIfOversizedTests(unittest.TestCase):
+ 
+ if __name__ == "__main__":
+     unittest.main()
++
++
++def test_spill_config_reads_the_profile_config_and_hands_out_its_own_dict(tmp_path, monkeypatch):
++    """Read from the real config.yaml; mutating what it returns never reaches the next read (the
++    shared cached config tree is not handed out)."""
++    from hermes_cli import config as config_mod
++
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    (tmp_path / "config.yaml").write_text(
++        "hooks:\n  output_spill:\n    max_chars: 1234\n    directory: /spill\n", encoding="utf-8")
++    config_mod._LOAD_CONFIG_CACHE.clear()
++    first = hos.get_spill_config()
++    assert first["max_chars"] == 1234 and first["directory"] == "/spill"
++    first["max_chars"] = 1
++    first["directory"] = "/elsewhere"
++    again = hos.get_spill_config()
++    assert again["max_chars"] == 1234 and again["directory"] == "/spill"
++    assert config_mod.load_config()["hooks"]["output_spill"] == {"max_chars": 1234, "directory": "/spill"}
+diff --git a/tools/hook_output_spill.py b/tools/hook_output_spill.py
+index 8ec23fc4459..d2d833beb01 100644
+--- a/tools/hook_output_spill.py
++++ b/tools/hook_output_spill.py
+@@ -31,8 +31,8 @@ def get_spill_config() -> dict[str, Any]:
+     """Return resolved hook output-spill config. Never raises."""
+     section: dict[str, Any] = {}
+     try:
+-        from hermes_cli.config import load_config
+-        cfg = load_config() or {}
++        from hermes_cli.config import load_config_readonly  # read only: no copy of the whole tree per API call
++        cfg = load_config_readonly() or {}
+         hooks = cfg.get("hooks") if isinstance(cfg, dict) else None
+         if isinstance(hooks, dict) and isinstance(hooks.get("output_spill"), dict):
+             section = hooks["output_spill"]
+-- 
+2.53.0
+

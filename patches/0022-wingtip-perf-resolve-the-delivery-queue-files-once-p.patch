@@ -1,0 +1,115 @@
+From 3cb5ca9c45580fd2fe790c3c452db2ee991e2ffa Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 12:47:02 -0300
+Subject: [PATCH 22/33] wingtip: perf: resolve the delivery-queue files once
+ per housekeeping tick
+
+DeliveryQueueWatch polls every served profile's cron/deliveries.db (and
+its -wal) once a second between housekeeping ticks, and each poll called
+cron.delivery_queue.queue_path(home), which resolves the home: a realpath
+per served profile per second, whether or not anything is queued. With 30
+served profiles that is 2.2 ms/turn of realpath at 20 concurrent turns and
+the same cost every second at idle.
+
+The served homes were already re-read only at each tick (refresh_homes);
+the queue file names are now derived there too, and a poll is just the
+two stats per profile it always did. Nothing a poll can see changes: the
+served set and its paths move at the tick, as before, and a stat follows
+any link on the path at poll time.
+
+Test: a served home's queue and WAL writes wake the drain; a home that
+starts being served is watched from the next tick.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gateway/run_delivery_queue_watch.py           | 32 +++++++++++--------
+ .../test_cron_delivery_housekeeping.py        | 27 ++++++++++++++++
+ 2 files changed, 45 insertions(+), 14 deletions(-)
+
+diff --git a/gateway/run_delivery_queue_watch.py b/gateway/run_delivery_queue_watch.py
+index f32be1b6118..7e00e3a2c77 100644
+--- a/gateway/run_delivery_queue_watch.py
++++ b/gateway/run_delivery_queue_watch.py
+@@ -31,26 +31,30 @@ class DeliveryQueueWatch:
+     def __init__(self, homes: Callable[[], Iterable[Optional[Path]]], drain: Callable[[], None]) -> None:
+         self._homes = homes
+         self.drain = drain
+-        self._served: list = list(homes())
++        self._files: tuple[str, ...] = ()
++        self.refresh_homes()
+         self._seen = self._stamp()
+ 
+     def refresh_homes(self) -> None:
+-        """Re-resolve the served profiles once per tick (a directory read under multiplex),
+-        not on every poll; a profile that appears mid-interval is drained by the tick itself."""
+-        self._served = list(self._homes())
+-
+-    def _stamp(self) -> tuple:
++        """Re-resolve the served profiles and their queue files once per tick (a directory read
++        under multiplex, a realpath per home), not on every poll; a profile that appears
++        mid-interval is drained by the tick itself."""
+         from cron.delivery_queue import queue_path
+ 
+-        stamps = []
+-        for home in self._served:
++        files = []
++        for home in self._homes():
+             path = queue_path(home)
+-            for candidate in (path, path.with_name(path.name + "-wal")):
+-                try:
+-                    info = os.stat(candidate)
+-                except OSError:
+-                    continue
+-                stamps.append((str(candidate), info.st_mtime_ns, info.st_size))
++            files += (str(path), str(path.with_name(path.name + "-wal")))
++        self._files = tuple(files)
++
++    def _stamp(self) -> tuple:
++        stamps = []
++        for candidate in self._files:
++            try:
++                info = os.stat(candidate)
++            except OSError:
++                continue
++            stamps.append((candidate, info.st_mtime_ns, info.st_size))
+         return tuple(stamps)
+ 
+     def changed(self) -> bool:
+diff --git a/tests/gateway/test_cron_delivery_housekeeping.py b/tests/gateway/test_cron_delivery_housekeeping.py
+index 407d31ced40..3e22ee31975 100644
+--- a/tests/gateway/test_cron_delivery_housekeeping.py
++++ b/tests/gateway/test_cron_delivery_housekeeping.py
+@@ -292,3 +292,30 @@ def test_the_watch_settles_after_the_drain_wrote_its_outcome(tmp_path, monkeypat
+     # Hosts whose SQLite runs the queue in WAL mode write to the -wal file first.
+     (tmp_path / "deliveries.db-wal").write_bytes(b"frame")
+     assert watch.changed() is True
++
++
++def test_the_watch_sees_each_served_home_queue_and_learns_new_homes_at_the_tick(tmp_path, monkeypatch):
++    """Each served profile's own queue file wakes the drain; a profile that starts being served
++    is watched from the next tick (``refresh_homes``), when the served homes are re-read."""
++    from cron import delivery_queue
++    from gateway.run_delivery_queue_watch import DeliveryQueueWatch
++
++    monkeypatch.setattr(delivery_queue, "DELIVERY_DB", None)
++    home_a, home_b = tmp_path / "a", tmp_path / "b"
++    for home in (home_a, home_b):
++        (home / "cron").mkdir(parents=True)
++    served = [home_a]
++    watch = DeliveryQueueWatch(lambda: list(served), lambda: None)
++    assert watch.changed() is False
++
++    (home_a / "cron" / "deliveries.db").write_bytes(b"a")
++    assert watch.changed() is True
++    assert watch.changed() is False
++
++    served.append(home_b)
++    (home_b / "cron" / "deliveries.db").write_bytes(b"b")
++    assert watch.changed() is False, "not served yet at the last tick"
++    watch.refresh_homes()
++    assert watch.changed() is True
++    (home_b / "cron" / "deliveries.db-wal").write_bytes(b"frame")
++    assert watch.changed() is True
+-- 
+2.53.0
+

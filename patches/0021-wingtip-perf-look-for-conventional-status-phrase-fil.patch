@@ -1,0 +1,85 @@
+From b251c3228dcfd61e040d6fa27febafcf1338d43b Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 12:46:29 -0300
+Subject: [PATCH 21/33] wingtip: perf: look for conventional status-phrase
+ files with one lstat
+
+resolve_status_phrase_catalog runs on every gateway turn
+(_run_agent_display_settings) and looks for the two conventional
+profile-relative phrase files, status_phrases.yaml and status_phrases/.
+_iter_phrase_files resolved the home and the candidate before learning
+that neither exists, which is the common case: four realpaths per turn,
+4.6 ms/turn in the 30-profile gateway profile at 20 concurrent turns.
+
+A candidate that does not even lexist yields nothing, which is what the
+resolve, relative_to and is_file/is_dir checks concluded for it before,
+so it now returns [] after one lstat; anything that exists (a dangling
+link included) takes the old path, escape check and all.
+resolve_status_phrase_catalog with no user files: 130 -> 37 us (timeit).
+
+Test: a conventional file is picked up as soon as it appears, and a
+conventional directory that links out of the home is still refused.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gateway/status_phrases.py            |  3 +++
+ tests/gateway/test_status_phrases.py | 19 +++++++++++++++++++
+ 2 files changed, 22 insertions(+)
+
+diff --git a/gateway/status_phrases.py b/gateway/status_phrases.py
+index 02cfe4b275b..97b6e274804 100644
+--- a/gateway/status_phrases.py
++++ b/gateway/status_phrases.py
+@@ -8,6 +8,7 @@ purpose so config stays profile-portable and cannot read arbitrary files."""
+ 
+ from __future__ import annotations
+ 
++import os
+ import random as _random
+ from collections.abc import Mapping, MutableSequence
+ from pathlib import Path
+@@ -66,6 +67,8 @@ def _iter_phrase_files(base_dir: Path, raw_path: Any) -> list[Path]:
+     candidate = Path(raw).expanduser()
+     if not raw or candidate.is_absolute() or ".." in candidate.parts:
+         return []
++    if not os.path.lexists(base_dir / candidate):
++        return []  # the common case (no user phrase files): one lstat instead of two resolves
+     base = base_dir.resolve()
+     path = (base / candidate).resolve()
+     try:
+diff --git a/tests/gateway/test_status_phrases.py b/tests/gateway/test_status_phrases.py
+index 50a18a3ed86..f9f6c500fa8 100644
+--- a/tests/gateway/test_status_phrases.py
++++ b/tests/gateway/test_status_phrases.py
+@@ -1,5 +1,7 @@
+ import random
+ 
++import pytest
++
+ from gateway.status_phrases import (
+     choose_status_phrase,
+     resolve_status_phrase_catalog,
+@@ -49,3 +51,20 @@ def test_choose_status_phrase_uses_custom_catalog_without_leaking_args():
+ 
+     assert msg == "custom safe status text"
+     assert "SECRET" not in msg
++
++
++@pytest.mark.platforms("posix")  # symlinked phrase directory
++def test_conventional_phrase_file_is_read_when_present_and_a_link_out_of_home_is_not(tmp_path, monkeypatch):
++    home = tmp_path / "home"
++    home.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    assert "home file status text" not in resolve_status_phrase_catalog({}, None)["status"]
++
++    (home / "status_phrases.yaml").write_text("status:\n  - home file status text\n", encoding="utf-8")
++    assert "home file status text" in resolve_status_phrase_catalog({}, None)["status"]
++
++    outside = tmp_path / "outside"
++    outside.mkdir()
++    (outside / "x.yaml").write_text("status:\n  - escaped status text\n", encoding="utf-8")
++    (home / "status_phrases").symlink_to(outside, target_is_directory=True)
++    assert "escaped status text" not in resolve_status_phrase_catalog({}, None)["status"]
+-- 
+2.53.0
+

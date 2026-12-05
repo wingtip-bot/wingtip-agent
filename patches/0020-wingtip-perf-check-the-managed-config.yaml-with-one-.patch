@@ -1,0 +1,167 @@
+From e2beb5e97634118b3d6d29eaf842889a5de9fdff Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 12:45:45 -0300
+Subject: [PATCH 20/33] wingtip: perf: check the managed config.yaml with one
+ stat per config cache check
+
+_load_config_cache_sig re-validates the merged config cache on every
+load_config / load_config_readonly / effective-config read: a stat of the
+user config.yaml, then get_managed_dir() (an is_dir of the managed
+directory) and a stat of <managed>/config.yaml. On the 30-profile gateway
+at 20 concurrent turns that is ~100 checks and 116 get_managed_dir calls
+per turn, the is_dir alone 8 ms/turn of the profile's stat time.
+
+The is_dir adds nothing to a cache check: a config.yaml found inside the
+directory proves the directory exists, and a missing directory fails the
+file's stat exactly as a missing file does (signature zeros either way).
+managed_scope.managed_file_signature(name) stats only the file, under the
+directory get_managed_dir would answer (_managed_dir_candidate, now the one
+place that picks the location; get_managed_dir is that plus is_dir and
+keeps every other caller). Two syscalls per cache check instead of three;
+the signature, and so every cache decision, is unchanged.
+
+Test: with no cache reset in between, the merged config follows the
+managed file appearing, changing, its directory removed and recreated,
+and the file removed. The managed-scope, config and env-loader suites
+pass (65 files).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ hermes_cli/config.py                          |  8 ++---
+ hermes_cli/managed_scope.py                   | 36 ++++++++++++++-----
+ tests/hermes_cli/test_managed_scope_config.py | 32 +++++++++++++++++
+ 3 files changed, 62 insertions(+), 14 deletions(-)
+
+diff --git a/hermes_cli/config.py b/hermes_cli/config.py
+index 073ef500ea8..58148f63a31 100644
+--- a/hermes_cli/config.py
++++ b/hermes_cli/config.py
+@@ -43,7 +43,7 @@ from hermes_constants import (
+     apply_secure_dir_policy, get_managed_system)
+ # Re-export from hermes_constants — canonical definition lives there.
+ from hermes_constants import LAUNCH_ONLY_ENV_KEYS, get_hermes_home, is_launch_only_env_key, get_process_hermes_home
+-from utils import atomic_replace, fast_safe_load, file_cache_version, file_signature, mkstemp_beside
++from utils import atomic_replace, fast_safe_load, file_signature, mkstemp_beside
+ from hermes_cli.config_set_scalars import _SCALAR_WORDS, _coerce_float, _coerce_int, _quoted_bool
+ from hermes_cli.config_issues import ConfigIssue, _issue
+ from hermes_cli.config_credential_values import (
+@@ -2034,11 +2034,7 @@ def _load_config_cache_sig(config_path: Path) -> tuple[Optional[tuple[Any, ...]]
+         user_sig: Optional[tuple[Any, ...]] = config_cache_version(config_path)
+     except FileNotFoundError:
+         user_sig = None
+-    managed_dir = managed_scope.get_managed_dir()
+-    try:
+-        managed_sig = file_cache_version(managed_dir / "config.yaml") if managed_dir else (0, 0, 0, 0, "")  # config-reader: ok — managed overlay
+-    except OSError:
+-        managed_sig = (0, 0, 0, 0, "")
++    managed_sig = managed_scope.managed_file_signature("config.yaml")  # config-reader: ok — managed overlay
+     if user_sig is None and managed_sig == (0, 0, 0, 0, ""):
+         return None, None
+     return user_sig, (*(user_sig or (0, 0, 0, 0, "")), *managed_sig)
+diff --git a/hermes_cli/managed_scope.py b/hermes_cli/managed_scope.py
+index b67d5ec06ee..791f710e98b 100644
+--- a/hermes_cli/managed_scope.py
++++ b/hermes_cli/managed_scope.py
+@@ -3,8 +3,8 @@
+ DISTINCT from ``hermes_cli.config.is_managed()`` / ``HERMES_MANAGED`` (a coarse package-manager
+ write-lock that blocks all mutation); this layer injects specific immutable values. The two are
+ independent and may coexist. v1 enforcement is filesystem permissions only (see
+-``docs/design/managed-scope.md`` §7); ``get_managed_dir()`` is the single seam for adding
+-macOS / Windows native locations later.
++``docs/design/managed-scope.md`` §7); ``_managed_dir_candidate()`` (behind ``get_managed_dir()``) is
++the single seam for adding macOS / Windows native locations later.
+ """
+ from __future__ import annotations
+ 
+@@ -27,7 +27,7 @@ from utils import fast_safe_load, file_cache_version, file_signature  # file_sig
+ 
+ logger = logging.getLogger(__name__)
+ 
+-# POSIX default. Other-platform locations belong ONLY inside get_managed_dir().
++# POSIX default. Other-platform locations belong ONLY inside _managed_dir_candidate().
+ _DEFAULT_MANAGED_DIR = Path("/etc/hermes")
+ 
+ _CACHE_LOCK = threading.Lock()
+@@ -49,14 +49,34 @@ def get_managed_dir() -> Optional[Path]:
+     honored only when non-empty AND the directory exists), then ``/etc/hermes`` when it exists.
+     A missing directory resolves to None — the common case, so it must be cheap + side-effect-free.
+     """
++    p = _managed_dir_candidate()
++    return p if p is not None and p.is_dir() else None
++
++
++def _managed_dir_candidate() -> Optional[Path]:
++    """The directory :func:`get_managed_dir` would answer if it exists, without checking that it does."""
+     override = os.environ.get("HERMES_MANAGED_DIR", "").strip()
+     if override:
+-        p = Path(override)
+-    elif _under_pytest():
++        return Path(override)
++    if _under_pytest():
+         return None
+-    else:
+-        p = _DEFAULT_MANAGED_DIR
+-    return p if p.is_dir() else None
++    return _DEFAULT_MANAGED_DIR
++
++
++def managed_file_signature(name: str) -> tuple:
++    """``file_cache_version`` of the managed scope's *name*, or ``(0, 0, 0, 0, "")`` when there is no
++    managed scope or no such file. One stat: a file found inside the directory proves it exists, so a
++    cache re-validated on every read does not check the directory first."""
++    managed_dir = _managed_dir_candidate()
++    if managed_dir is None:
++        return _NO_MANAGED_FILE
++    try:
++        return file_cache_version(managed_dir / name)
++    except OSError:
++        return _NO_MANAGED_FILE
++
++
++_NO_MANAGED_FILE = (0, 0, 0, 0, "")
+ 
+ 
+ def invalidate_managed_cache() -> None:
+diff --git a/tests/hermes_cli/test_managed_scope_config.py b/tests/hermes_cli/test_managed_scope_config.py
+index 61ad3944de2..96ec51b3f5d 100644
+--- a/tests/hermes_cli/test_managed_scope_config.py
++++ b/tests/hermes_cli/test_managed_scope_config.py
+@@ -101,3 +101,35 @@ def test_managed_bare_string_model_flattens_to_default_on_load(homes):
+     _write(managed / "config.yaml", "model: managed/bare\n")
+     cfg = load_config()
+     assert cfg_get(cfg, "model", "default") == "managed/bare"
++
++
++def test_cached_config_follows_the_managed_file_and_its_directory(homes):
++    """The merged-config cache is re-validated against the managed file on every load, with no cache
++    reset: the file appearing, changing, vanishing, and its whole directory going away and coming
++    back each change what the next load returns."""
++    import os
++    import shutil
++    import time
++
++    from hermes_cli.config import cfg_get, load_config
++
++    home, managed = homes
++    _write(home / "config.yaml", "model:\n  default: user/model\n")
++    assert cfg_get(load_config(), "model", "default") == "user/model"
++
++    def managed_writes(body, *, stamp):
++        (managed / "config.yaml").write_text(body, encoding="utf-8")
++        os.utime(managed / "config.yaml", (stamp, stamp))  # distinct signatures, no racy window
++
++    old = time.time() - 600
++    managed_writes("model:\n  default: managed/one\n", stamp=old)
++    assert cfg_get(load_config(), "model", "default") == "managed/one"
++    managed_writes("model:\n  default: managed/two\n", stamp=old + 60)
++    assert cfg_get(load_config(), "model", "default") == "managed/two"
++    shutil.rmtree(managed)
++    assert cfg_get(load_config(), "model", "default") == "user/model"
++    managed.mkdir()
++    managed_writes("model:\n  default: managed/three\n", stamp=old + 120)
++    assert cfg_get(load_config(), "model", "default") == "managed/three"
++    (managed / "config.yaml").unlink()
++    assert cfg_get(load_config(), "model", "default") == "user/model"
+-- 
+2.53.0
+

@@ -1,7 +1,7 @@
 From edcf9c605d2e24c2f9b602fc8fd84fbc233cb853 Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 21:36:31 -0300
-Subject: [PATCH 03/16] wingtip: perf: answer store_exists without opening the
+Subject: [PATCH 03/33] wingtip: perf: answer store_exists without opening the
  store
 
 store_exists(scope) asked the readiness probe and compared its detail with
@@ -31,7 +31,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  6 files changed, 37 insertions(+), 5 deletions(-)
 
 diff --git a/persistence/core/health.py b/persistence/core/health.py
-index 0954bc9288..050a628eb4 100644
+index 0954bc9288c..050a628eb49 100644
 --- a/persistence/core/health.py
 +++ b/persistence/core/health.py
 @@ -31,6 +31,10 @@ class StorageHealth(Protocol):
@@ -46,7 +46,7 @@ index 0954bc9288..050a628eb4 100644
          """Probe readiness: a store that does not exist yet is ``ok`` with ``"not initialized"``; a latched store is ``degraded`` with ``"corrupt"``; otherwise one read that never creates or migrates, whose structural failure latches and reports ``"corrupt"`` and whose other failures report their class name."""
          ...
 diff --git a/persistence/sqlite/services.py b/persistence/sqlite/services.py
-index f7c42f590f..2ed96a60fc 100644
+index f7c42f590fe..2ed96a60fc6 100644
 --- a/persistence/sqlite/services.py
 +++ b/persistence/sqlite/services.py
 @@ -18,12 +18,16 @@ from ._backend import register_repository
@@ -78,7 +78,7 @@ index f7c42f590f..2ed96a60fc 100644
          return probe_state_db(self._path)
  
 diff --git a/persistence_assembly.py b/persistence_assembly.py
-index 7bab0d185e..63f48bf7e7 100644
+index 7bab0d185e6..63f48bf7e7e 100644
 --- a/persistence_assembly.py
 +++ b/persistence_assembly.py
 @@ -308,8 +308,9 @@ def storage_health(scope: ProfileScope) -> StorageHealth:
@@ -94,7 +94,7 @@ index 7bab0d185e..63f48bf7e7 100644
  
  @contextmanager
 diff --git a/tests/contracts/_reference/core/health.py b/tests/contracts/_reference/core/health.py
-index 3e1b448f9b..61fe3937f4 100644
+index 3e1b448f9b0..61fe3937f4a 100644
 --- a/tests/contracts/_reference/core/health.py
 +++ b/tests/contracts/_reference/core/health.py
 @@ -21,9 +21,11 @@ class InMemoryStorageHealth:
@@ -112,7 +112,7 @@ index 3e1b448f9b..61fe3937f4 100644
          return StorageProbe(status="ok", detail=None)
  
 diff --git a/tests/contracts/core/test_storage_health_contract.py b/tests/contracts/core/test_storage_health_contract.py
-index d1cdbad066..141f8799ab 100644
+index d1cdbad0662..141f8799ab5 100644
 --- a/tests/contracts/core/test_storage_health_contract.py
 +++ b/tests/contracts/core/test_storage_health_contract.py
 @@ -12,6 +12,7 @@ def test_health_is_the_storage_health_protocol(backend, scope_a):
@@ -131,7 +131,7 @@ index d1cdbad066..141f8799ab 100644
      assert store_a.health.storage_state() is StorageState.OK
      assert store_b.health.probe() == StorageProbe(status="ok", detail="not initialized")
 diff --git a/tests/persistence_sqlite/core/test_assembly.py b/tests/persistence_sqlite/core/test_assembly.py
-index 3fc27bb9f8..fabfccfe8f 100644
+index 3fc27bb9f8f..fabfccfe8fc 100644
 --- a/tests/persistence_sqlite/core/test_assembly.py
 +++ b/tests/persistence_sqlite/core/test_assembly.py
 @@ -122,6 +122,22 @@ def test_health_and_location_doors_answer_without_opening_a_store():

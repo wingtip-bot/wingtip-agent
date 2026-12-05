@@ -1,0 +1,74 @@
+From 9a4278efe1b245a4589957a6654f2076433c3bee Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:12:10 -0300
+Subject: [PATCH 26/33] wingtip: perf: look for a Hermes root's marker files
+ before its tombstone folder
+
+_is_hermes_profiles_root decides whether <dir>/profiles/<name> is a named
+profile (outside the classic ~/.hermes layout) by checking for a
+profiles/.deleted tombstone folder, then for a home marker file
+(config.yaml, .env, state.db) at the root. Only `profile delete` creates
+the tombstone folder, while every real root carries config.yaml, so the
+usual answer took two stats. named_profile_home asks it ~50 times per turn
+on the 30-profile gateway at 20 concurrent turns (persistence scopes,
+terminal task keys, profile_exists).
+
+The same two conditions are now tested markers first; the answer is the
+same boolean, and the usual one costs one stat.
+
+Test: under a root that is not the default one, a profile is named only
+once the root carries a tombstone folder or a marker file.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ hermes_constants.py            |  7 ++++---
+ tests/test_hermes_constants.py | 18 ++++++++++++++++++
+ 2 files changed, 22 insertions(+), 3 deletions(-)
+
+diff --git a/hermes_constants.py b/hermes_constants.py
+index 1888cecacf5..6b0a58a8565 100644
+--- a/hermes_constants.py
++++ b/hermes_constants.py
+@@ -364,9 +364,10 @@ def _is_hermes_profiles_root(profiles_dir: Path) -> bool:
+     if root.name == ".hermes":
+         return True
+     try:
+-        if (profiles_dir / _DELETED_PROFILES_DIR).is_dir() or any(
+-            (root / marker).exists() for marker in _HERMES_HOME_MARKERS
+-        ):
++        # Markers first: a real root carries config.yaml, so the usual answer costs one stat.
++        if any((root / marker).exists() for marker in _HERMES_HOME_MARKERS) or (
++            profiles_dir / _DELETED_PROFILES_DIR
++        ).is_dir():
+             return True
+     except OSError:
+         pass
+diff --git a/tests/test_hermes_constants.py b/tests/test_hermes_constants.py
+index ab7f7868ea8..12f7e806c19 100644
+--- a/tests/test_hermes_constants.py
++++ b/tests/test_hermes_constants.py
+@@ -710,3 +710,21 @@ class TestProfileNameForHomeThroughLinks:
+         monkeypatch.setenv("HERMES_HOME", str(link))
+         assert profile_name_for_home(real) == "default"
+         assert profile_name_for_home(real / "profiles" / "coder") == "coder"
++
++
++class TestNamedProfileHomeRootEvidence:
++    """``<dir>/profiles/<name>`` is a named profile only under a provable Hermes root: one carrying
++    a home marker file or a ``profiles/.deleted`` tombstone folder."""
++
++    def test_each_kind_of_evidence_makes_a_root(self, tmp_path, monkeypatch):
++        from hermes_constants import named_profile_home
++        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "elsewhere"))
++        root = tmp_path / "deploy"
++        home = root / "profiles" / "coder"
++        home.mkdir(parents=True)
++        assert named_profile_home(home / "memories") is None
++        (root / "profiles" / ".deleted").mkdir()
++        assert named_profile_home(home / "memories") == home
++        (root / "profiles" / ".deleted").rmdir()
++        (root / "state.db").write_bytes(b"")
++        assert named_profile_home(home / "memories") == home
+-- 
+2.53.0
+

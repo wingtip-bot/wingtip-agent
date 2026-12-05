@@ -1,0 +1,64 @@
+From 67b0a38799c72ae7e0198186ecf00f77942beb3c Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:23:35 -0300
+Subject: [PATCH 30/33] wingtip: perf: read model_config and fork identity
+ without the full session row
+
+Two store reads fetched the whole session with get_session (a token-count
+flush, then the row JOINed twice to system_prompts for the resolved
+system prompt and tool list, 26 KB of overflow pages on the 30-profile
+fixture) to use one or three of its columns, once or more per turn:
+
+- get_session_model_config_value (the context compressor's durable
+  state, the reasoning-replay and usage readers) reads one key of
+  model_config;
+- declared_scope_identity (the prompt-cache conversation scope) reads
+  source and the fork markers (source, model_config, parent_session_id).
+
+The first now selects model_config alone; the second reads the
+compression walk's five-column row. The answers are the same: none of
+those columns is a token total or a prompt (the usage flush only applies
+token, cost, model and prompt-cache-clock deltas), and the fork rule
+reads the raw model_config exactly as before. ~95 -> ~10 us per read on
+a local copy of the fixture's state.db.
+
+Test: the declared-conversation-scope, model-config readers'
+(reasoning replay, codex resume and seed, usage anchor, runway) and
+conversation store/contract suites pass (185 files).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ persistence/sqlite/conversation/_store/sessions.py | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/persistence/sqlite/conversation/_store/sessions.py b/persistence/sqlite/conversation/_store/sessions.py
+index b1e8bb748bb..d801e27f358 100644
+--- a/persistence/sqlite/conversation/_store/sessions.py
++++ b/persistence/sqlite/conversation/_store/sessions.py
+@@ -758,9 +758,10 @@ def patch_session_model_config(holder: StoreHolder, session_id: str, patch: dict
+ 
+ 
+ def get_session_model_config_value(holder: StoreHolder, session_id: str, key: str, default: Any = None) -> Any:
+-    """Read one key out of a session's model_config JSON (tolerant parse)."""
+-    session = get_session(holder, session_id) or {}
+-    return _parse_model_config(session.get("model_config")).get(key, default)
++    """Read one key out of a session's model_config JSON (tolerant parse). Reads that one column:
++    the full ``get_session`` row JOINs the stored prompt and tool list, tens of KB."""
++    row = holder._read_one("SELECT model_config FROM sessions WHERE id = ?", (session_id,))
++    return _parse_model_config(row[0] if row else None).get(key, default)
+ 
+ 
+ def update_session_runtime_lock(
+@@ -1611,7 +1612,8 @@ def declared_scope_identity(holder: StoreHolder, session_id: str) -> tuple[bool,
+     (@teknium1 on 98811). The marker rules stay here, beside :meth:`is_explicit_fork_child`, instead of
+     being re-implemented by the caller. See #98811.
+     """
+-    session = get_session(holder, session_id)
++    from persistence.sqlite.conversation._store.compression import _lineage_row  # the columns the fork rule reads
++    session = _lineage_row(holder, session_id)
+     if not session:
+         return False, ""
+     return _is_explicit_fork_child_row(holder, session), str(session.get("source") or "").strip()
+-- 
+2.53.0
+

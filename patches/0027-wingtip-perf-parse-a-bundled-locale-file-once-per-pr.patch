@@ -1,0 +1,110 @@
+From fd919ce27a9e9ec562dd717f8db1e7c786461b16 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:14:35 -0300
+Subject: [PATCH 27/33] wingtip: perf: parse a bundled locale file once per
+ process, not once per profile
+
+i18n keeps one merged catalog per (home, language), and building one
+started by parsing the bundled locales/<lang>.yaml again. en.yaml is ~260
+KB of YAML (3,577 keys), 85 ms to parse with ruamel here; a multiplexing
+gateway pays it at the first agent turn of every served profile (the
+spinner's thinking verbs ask for a catalog), so a 30-profile gateway
+spends 2.5 s of CPU re-reading one shipped file, and every newly served
+profile adds another parse: 10.3 ms/turn in the 30-profile profile at 20
+concurrent turns.
+
+The bundled layer is the same for every home: _parsed_bundled caches it
+per (locales directory, language) like _bundled_surfaces, and
+_load_bundled hands each caller a copy, since _load_catalog layers the
+home's overlay and the plugin packs into it. reset_language_cache clears
+it with the other layer views.
+
+Test: three homes, one with a de overlay, load de: the first gets its
+overlay and the others the bundled text, from a single parse of the
+bundled file; reset_language_cache parses it again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ agent/i18n.py                   | 14 ++++++++++++--
+ tests/agent/test_i18n_layers.py | 33 +++++++++++++++++++++++++++++++++
+ 2 files changed, 45 insertions(+), 2 deletions(-)
+
+diff --git a/agent/i18n.py b/agent/i18n.py
+index 24282916546..d05fe00effb 100644
+--- a/agent/i18n.py
++++ b/agent/i18n.py
+@@ -152,8 +152,17 @@ def _normalize_lang(value: Any, home: str | None = None) -> str:
+ 
+ 
+ def _load_bundled(lang: str) -> dict[str, str]:
+-    """One bundled locale YAML flattened to dotted keys (empty dict on any failure — never crashes)."""
+-    path = _locales_dir() / f"{lang}.yaml"
++    """One bundled locale YAML flattened to dotted keys (empty dict on any failure — never crashes).
++    A fresh dict: callers layer the overlay and packs into it."""
++    return dict(_parsed_bundled(str(_locales_dir()), lang))
++
++
++@lru_cache(maxsize=32)
++def _parsed_bundled(locales_dir: str, lang: str) -> dict[str, str]:
++    """Parsed once per process, not once per profile home: the bundled files ship with the install and
++    ``en.yaml`` alone is ~260 KB of YAML, which each served profile's first catalog load re-parsed.
++    Keyed by directory like :func:`_bundled_surfaces`; cleared by :func:`reset_language_cache`."""
++    path = Path(locales_dir) / f"{lang}.yaml"
+     if not path.is_file():
+         logger.debug("i18n catalog missing for %s at %s", lang, path)
+         return {}
+@@ -223,6 +232,7 @@ def reset_language_cache() -> None:
+     an overlay file)."""
+     _config_language_cached.cache_clear()
+     _bundled_surfaces.cache_clear()
++    _parsed_bundled.cache_clear()
+     with _catalog_lock:
+         _catalog_cache.clear()
+         _supported_cache.clear()
+diff --git a/tests/agent/test_i18n_layers.py b/tests/agent/test_i18n_layers.py
+index 6aa61737e94..7b1e406bbb9 100644
+--- a/tests/agent/test_i18n_layers.py
++++ b/tests/agent/test_i18n_layers.py
+@@ -114,6 +114,39 @@ def test_overlay_is_profile_scoped_across_two_homes(tmp_path, monkeypatch, clean
+     assert i18n.t(_KEY, lang="de") == "Nur A"
+ 
+ 
++def test_bundled_catalog_is_parsed_once_for_every_home_and_never_carries_an_overlay(
++        tmp_path, monkeypatch, clean_layers):
++    """Each served profile's first catalog load shares one parse of the bundled file; a home's overlay
++    is layered over a copy, so the next home still sees the bundled text."""
++    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
++
++    parses = []
++    real_parse = i18n_layers.parse_locale_file
++    monkeypatch.setattr(i18n_layers, "parse_locale_file", lambda path: parses.append(path) or real_parse(path))
++    homes = [tmp_path / name for name in ("a", "b", "c")]
++    for home in homes:
++        (home / "locales").mkdir(parents=True)
++    (homes[0] / "locales" / "de.yaml").write_text(yaml.safe_dump({"approval": {"denied": "Nur A"}}),
++                                                  encoding="utf-8")
++    monkeypatch.setenv("HERMES_HOME", str(homes[0]))
++    i18n.reset_language_cache()
++    bundled_path = i18n._locales_dir() / "de.yaml"
++    bundled_de = real_parse(bundled_path)[_KEY]
++
++    seen = []
++    for home in homes:
++        token = set_hermes_home_override(home)
++        try:
++            seen.append(i18n.t(_KEY, lang="de"))
++        finally:
++            reset_hermes_home_override(token)
++    assert seen == ["Nur A", bundled_de, bundled_de]
++    assert parses.count(bundled_path) == 1
++    i18n.reset_language_cache()
++    assert i18n.t(_KEY, lang="de") == "Nur A"
++    assert parses.count(bundled_path) == 2
++
++
+ # ── plugin packs through the real loader ──────────────────────────────────────────────────────
+ 
+ 
+-- 
+2.53.0
+

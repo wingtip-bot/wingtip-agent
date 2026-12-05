@@ -1,0 +1,223 @@
+From e436384710e1c09615d2e6df2d867ae95fa6481a Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 12:57:42 -0300
+Subject: [PATCH 23/33] wingtip: perf: check one profile, not the whole roster,
+ for each /p/<name>/ request
+
+A multiplexing gateway's api_server validates every /p/<name>/ request
+with resolve_request_profile, which built the full profiles_to_serve
+roster and tested membership: for every profile under profiles/ an
+is_dir, identity markers, tombstone, gateway.standalone (config
+signature), gateway.parked and run-elsewhere check, on the event loop,
+per request. 3.1 ms per request with 30 profiles (timeit), linear in the
+number of profiles; 13.8 ms/turn of the 30-profile gateway profile at 20
+concurrent turns.
+
+hermes_cli.profiles.serves_profile(name) answers the same membership for
+the one name: "default" unless it runs elsewhere; otherwise a valid
+profile id that the profiles folder lists (one name listing, no per-entry
+stats) and that passes the very checks the roster applies to each entry
+(live, not standalone, not parked, not run elsewhere). A folder that
+cannot be listed takes the full roster, which owns the rule for a backend
+denied the folder. resolve_request_profile asks it for the prefix and,
+for the 'hermes' alias, for "default"; any error still rejects the
+request. 3.1 ms -> 0.15 ms per request at 30 profiles, and flat in the
+number of profiles.
+
+Test: for live, standalone, parked, run-elsewhere, tombstoned, marker-less
+and non-id directories, missing names and the default profile (also once
+marked run-elsewhere), serves_profile answers exactly the roster's
+membership. The api_server prefix tests that stubbed the roster now stub
+serves_profile with the same served names; 74 roster/prefix test files
+pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../platforms/api_server_profile_prefix.py    | 12 ++++----
+ hermes_cli/profiles.py                        | 24 +++++++++++++++
+ .../test_api_server_multiplex_secret_scope.py |  6 ++--
+ ...t_api_server_profile_prefix_misdelivery.py |  4 +--
+ .../test_multiplex_api_server_routing.py      | 21 ++++----------
+ tests/hermes_cli/test_profiles.py             | 29 +++++++++++++++++++
+ 6 files changed, 68 insertions(+), 28 deletions(-)
+
+diff --git a/gateway/platforms/api_server_profile_prefix.py b/gateway/platforms/api_server_profile_prefix.py
+index 033c0447f2b..e60988ad5c4 100644
+--- a/gateway/platforms/api_server_profile_prefix.py
++++ b/gateway/platforms/api_server_profile_prefix.py
+@@ -70,14 +70,12 @@ def resolve_request_profile(adapter: Any, request: Any):
+             alias and _prefix_names_served_profile("default") and _handle_is_free())
+         return None if served else _PROFILE_REJECTED
+     try:
+-        from hermes_cli.profiles import profiles_to_serve
+-        served = {name for name, _ in profiles_to_serve(multiplex=True)}
++        from hermes_cli.profiles import serves_profile
++        if serves_profile(profile):
++            return profile
++        if alias and serves_profile("default") and _handle_is_free():
++            return "default"
+     except Exception:
+         # Fail closed: a prefix this gateway cannot prove it serves is a 404.
+         logger.warning("Cannot list served profiles for /p/%s/", profile, exc_info=True)
+-        return _PROFILE_REJECTED
+-    if profile in served:
+-        return profile
+-    if alias and "default" in served and _handle_is_free():
+-        return "default"
+     return _PROFILE_REJECTED
+diff --git a/hermes_cli/profiles.py b/hermes_cli/profiles.py
+index 84c228a9dd6..28e59e8227b 100644
+--- a/hermes_cli/profiles.py
++++ b/hermes_cli/profiles.py
+@@ -1124,6 +1124,30 @@ def profiles_to_serve(multiplex: bool, *, include_standalone: bool = False, incl
+     return serve if include_run_elsewhere else without_profiles_run_elsewhere(serve)
+ 
+ 
++def serves_profile(name: str) -> bool:
++    """Whether a multiplexing gateway serves *name*: ``name`` is among the names
++    ``profiles_to_serve(multiplex=True)`` lists, decided for that one profile. The api_server asks
++    it for every ``/p/<name>/`` request, and the full listing reads every profile's directory (an
++    is_dir, identity, tombstone, standalone, parked and run-elsewhere check each), so a request
++    cost grew with the number of profiles. Here the profiles folder is listed by name only and the
++    same checks run on the one entry. A folder that cannot be listed takes the full listing, which
++    knows the rule for that case."""
++    if name == "default":
++        return bool(without_profiles_run_elsewhere([("default", _get_default_hermes_home())]))
++    if not _PROFILE_ID_RE.match(name):
++        return False
++    profiles_root = _get_profiles_root()
++    try:
++        if not profiles_root.is_dir():
++            return False
++        listed = name in os.listdir(profiles_root)
++    except PermissionError:
++        return any(served == name for served, _ in profiles_to_serve(multiplex=True))
++    entry = profiles_root / name
++    return (listed and named_profile_is_live(entry) and not profile_is_standalone(entry)
++            and not profile_is_parked(entry) and bool(without_profiles_run_elsewhere([(name, entry)])))
++
++
+ def _resolve_clone_source(clone_from: Optional[str]) -> Path:
+     """Directory to clone from: the named profile, or the active profile when ``None``."""
+     require_file_tooling("Profile clone")
+diff --git a/tests/gateway/test_api_server_multiplex_secret_scope.py b/tests/gateway/test_api_server_multiplex_secret_scope.py
+index 5b88f499609..e899d1f279a 100644
+--- a/tests/gateway/test_api_server_multiplex_secret_scope.py
++++ b/tests/gateway/test_api_server_multiplex_secret_scope.py
+@@ -109,10 +109,8 @@ async def test_profile_middleware_binds_auth_before_handler(
+         "_Runner", (), {"config": GatewayConfig(multiplex_profiles=True)}
+     )()
+     monkeypatch.setattr(
+-        "hermes_cli.profiles.profiles_to_serve",
+-        lambda multiplex: [
+-            ("default", tmp_path), ("worker", worker_home)
+-        ],
++        "hermes_cli.profiles.serves_profile",
++        lambda name: name in {"default", "worker"},
+     )
+     monkeypatch.setattr(
+         "hermes_cli.profiles.get_profile_dir",
+diff --git a/tests/gateway/test_api_server_profile_prefix_misdelivery.py b/tests/gateway/test_api_server_profile_prefix_misdelivery.py
+index b5ed691bc19..57ed4f322e1 100644
+--- a/tests/gateway/test_api_server_profile_prefix_misdelivery.py
++++ b/tests/gateway/test_api_server_profile_prefix_misdelivery.py
+@@ -80,8 +80,8 @@ class TestMultiplexOnUnchanged:
+             config=SimpleNamespace(multiplex_profiles=True)
+         )
+         monkeypatch.setattr(
+-            "hermes_cli.profiles.profiles_to_serve",
+-            lambda multiplex: [("worker", object())],
++            "hermes_cli.profiles.serves_profile",
++            lambda name: name in {"worker"},
+         )
+         assert adapter._resolve_request_profile(_request("worker")) == "worker"
+         assert adapter._resolve_request_profile(_request("ghost")) is _PROFILE_REJECTED
+diff --git a/tests/gateway/test_multiplex_api_server_routing.py b/tests/gateway/test_multiplex_api_server_routing.py
+index 706cf43b263..cd2024825d1 100644
+--- a/tests/gateway/test_multiplex_api_server_routing.py
++++ b/tests/gateway/test_multiplex_api_server_routing.py
+@@ -44,11 +44,8 @@ class TestApiServerProfileResolution:
+     def test_unserved_prefix_is_rejected(self, monkeypatch):
+         adapter = _make_adapter(multiplex=True)
+         monkeypatch.setattr(
+-            "hermes_cli.profiles.profiles_to_serve",
+-            lambda multiplex: [
+-                ("default", "/profiles/default"),
+-                ("worker", "/profiles/worker"),
+-            ],
++            "hermes_cli.profiles.serves_profile",
++            lambda name: name in {"default", "worker"},
+         )
+ 
+         assert (
+@@ -66,11 +63,8 @@ class TestApiServerProfileResolution:
+         does (#118076), not 404."""
+         adapter = _make_adapter(multiplex=True)
+         monkeypatch.setattr(
+-            "hermes_cli.profiles.profiles_to_serve",
+-            lambda multiplex: [
+-                ("default", "/profiles/default"),
+-                ("worker", "/profiles/worker"),
+-            ],
++            "hermes_cli.profiles.serves_profile",
++            lambda name: name in {"default", "worker"},
+         )
+ 
+         assert (
+@@ -83,11 +77,8 @@ class TestApiServerProfileResolution:
+         resolving to itself, never silently redirect to 'default'."""
+         adapter = _make_adapter(multiplex=True)
+         monkeypatch.setattr(
+-            "hermes_cli.profiles.profiles_to_serve",
+-            lambda multiplex: [
+-                ("default", "/profiles/default"),
+-                ("hermes", "/profiles/hermes"),
+-            ],
++            "hermes_cli.profiles.serves_profile",
++            lambda name: name in {"default", "hermes"},
+         )
+ 
+         assert (
+diff --git a/tests/hermes_cli/test_profiles.py b/tests/hermes_cli/test_profiles.py
+index c04d196742b..00a9904b38e 100644
+--- a/tests/hermes_cli/test_profiles.py
++++ b/tests/hermes_cli/test_profiles.py
+@@ -1700,6 +1700,35 @@ class TestProfilesToServe:
+         assert serve["default"] == _get_default_hermes_home()
+         assert serve["coder"] == get_profile_dir("coder")
+ 
++    def test_serves_profile_answers_what_the_roster_lists(self, profile_env):
++        """``serves_profile(name)`` is membership in ``profiles_to_serve(multiplex=True)``, for
++        every kind of directory under profiles/ and for names that are not there."""
++        from hermes_cli.profiles import serves_profile
++        from hermes_cli.profiles_run_elsewhere import mark_profile_run_elsewhere
++
++        for name in ("live", "solo", "parked", "elsewhere", "tombstoned"):
++            create_profile(name, no_alias=True)
++        (get_profile_dir("solo") / "config.yaml").write_text("gateway:\n  standalone: true\n", encoding="utf-8")
++        profiles.parked_marker_path(get_profile_dir("parked")).write_text("", encoding="utf-8")
++        mark_profile_run_elsewhere("elsewhere", "sandbox-plugin")
++        from hermes_constants import profile_tombstone_path
++        tombstone = profile_tombstone_path(get_profile_dir("tombstoned"))
++        tombstone.parent.mkdir(parents=True, exist_ok=True)
++        tombstone.mkdir()
++        (profiles._get_profiles_root() / "shell").mkdir()  # no identity marker: not a profile
++        (profiles._get_profiles_root() / "Upper").mkdir()  # not a profile id
++        (profiles._get_profiles_root() / "Upper" / "config.yaml").write_text("{}\n", encoding="utf-8")
++
++        served = {name for name, _ in profiles_to_serve(multiplex=True)}
++        assert served == {"default", "live"}
++        for name in ("default", "live", "solo", "parked", "elsewhere", "tombstoned", "shell", "Upper",
++                     "upper", "missing", ".deleted"):
++            assert serves_profile(name) is (name in served), name
++
++        mark_profile_run_elsewhere("default", "sandbox-plugin")
++        assert serves_profile("default") is False
++        assert "default" not in {name for name, _ in profiles_to_serve(multiplex=True)}
++
+     # ------------------------------------------------------------------
+     # gateway.standalone: authored opt-out of the host multiplexer
+     # ------------------------------------------------------------------
+-- 
+2.53.0
+

@@ -1,0 +1,61 @@
+From 118e9644a3fb640a61c53597a1fddcb813e82b8c Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:16:59 -0300
+Subject: [PATCH 28/33] wingtip: perf: read a session's message_count from its
+ list row
+
+The agent-cache coherence guard reads the session's message_count twice
+per turn: _current_message_count before reusing a cached agent, and
+_refresh_agent_cache_message_count after the turn to re-baseline it.
+Both fetched the full SessionRecord (sessions.get): a token-count flush
+and the row JOINed twice to system_prompts for the resolved system prompt
+and tool list, 26 KB of overflow pages on the 30-profile fixture, ~95 us
+per read on a local copy, for one integer.
+
+sessions.list_row returns the picker columns, message_count among them,
+from the sessions row alone (~10 us). The count is the same committed
+column: the usage flush that get() runs first only applies token, cost
+and model deltas, never message_count.
+
+Test: the agent-cache suite's real-store cases (re-baseline after our own
+turn, a cross-process append still invalidating, the in-band follow-up
+reuse) and the gateway tests that read message_count pass (37 files).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gateway/run_agent_cache.py   | 2 +-
+ gateway/session_execution.py | 5 +++--
+ 2 files changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/gateway/run_agent_cache.py b/gateway/run_agent_cache.py
+index 1f40b2654e7..ad5ed957801 100644
+--- a/gateway/run_agent_cache.py
++++ b/gateway/run_agent_cache.py
+@@ -637,7 +637,7 @@ class GatewayAgentCacheMixin:
+         if store is None or not session_id or not _cache_lock or _cache is None:
+             return
+         try:
+-            _sess_row = await store.aio.sessions.get(session_id)
++            _sess_row = await store.aio.sessions.list_row(session_id)  # the count only: no prompt JOIN
+             _live = _sess_row.message_count if _sess_row else None
+         except Exception:
+             return
+diff --git a/gateway/session_execution.py b/gateway/session_execution.py
+index 4e57b8a9d75..b236c7e0f34 100644
+--- a/gateway/session_execution.py
++++ b/gateway/session_execution.py
+@@ -80,8 +80,9 @@ class GatewaySessionAgentMixin:
+             return None
+         count = None
+         with suppress(Exception):
+-            # run_sync is off-loop (executor); sync DB is fine.
+-            row = store.sessions.get(ctx.session_id)
++            # run_sync is off-loop (executor); sync DB is fine. The picker columns carry the count without
++            # the full row's prompt/tool-list JOIN.
++            row = store.sessions.list_row(ctx.session_id)
+             if row:
+                 count = row.message_count
+         return count
+-- 
+2.53.0
+

@@ -1,0 +1,128 @@
+From 2a71791841e6d9173a7057b8cdcd8ebc424265f7 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 16:28:48 -0300
+Subject: [PATCH 33/33] wingtip: perf: key check_fn verdicts by the profile's
+ .env/config signature; TTL from the environment
+
+Measured: with 30+ profiles served by one gateway, each profile's next turn usually lands after its
+30 s check_fn entry expired, so availability probes (web API key checks and the like) ran on almost
+every turn: ~10 ms per turn after earlier fixes, plus a thread each.
+
+The multiplex cache scope now includes a stat signature (mtime_ns, size) of the profile's .env and
+config.yaml, so an operator adding or removing a key is seen on the next turn whatever the TTL. With
+that, a host can raise the TTL safely through HERMES_CHECK_FN_TTL_SECONDS (default unchanged, 30 s);
+only state outside the profile (a key revoked at its provider) waits for it. Single-profile processes
+keep the process-wide cache as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/tools/test_check_fn_scope_signature.py | 33 ++++++++++++++++++++
+ tools/registry.py                            | 31 ++++++++++++++++--
+ 2 files changed, 62 insertions(+), 2 deletions(-)
+ create mode 100644 tests/tools/test_check_fn_scope_signature.py
+
+diff --git a/tests/tools/test_check_fn_scope_signature.py b/tests/tools/test_check_fn_scope_signature.py
+new file mode 100644
+index 00000000000..5c73c9d15ec
+--- /dev/null
++++ b/tests/tools/test_check_fn_scope_signature.py
+@@ -0,0 +1,33 @@
++"""check_fn verdicts are keyed by the profile's .env/config.yaml signature, and the TTL is configurable."""
++
++import importlib
++import os
++import time
++
++import tools.registry as registry
++
++
++def test_scope_key_changes_when_profile_env_changes(tmp_path, monkeypatch):
++    home = tmp_path / "p1"
++    home.mkdir()
++    (home / ".env").write_text("A=1\n")
++    monkeypatch.setattr("agent.secret_scope.serves_routed_profile", lambda: True)
++    monkeypatch.setattr("hermes_constants.get_hermes_home_override", lambda: str(home))
++    first = registry.check_fn_cache_scope()
++    assert first == registry.check_fn_cache_scope()            # stable while nothing changes
++    time.sleep(0.01)
++    (home / ".env").write_text("A=1\nEXA_API_KEY=new\n")       # a key added by the operator
++    assert registry.check_fn_cache_scope() != first
++    other = tmp_path / "p2"
++    other.mkdir()
++    monkeypatch.setattr("hermes_constants.get_hermes_home_override", lambda: str(other))
++    assert registry.check_fn_cache_scope().split("|")[0] != first.split("|")[0]   # profiles never share
++
++
++def test_ttl_from_env(monkeypatch):
++    monkeypatch.setenv("HERMES_CHECK_FN_TTL_SECONDS", "600")
++    assert registry._ttl_from_env() == 600.0
++    monkeypatch.setenv("HERMES_CHECK_FN_TTL_SECONDS", "nope")
++    assert registry._ttl_from_env() == 30.0
++    monkeypatch.delenv("HERMES_CHECK_FN_TTL_SECONDS")
++    assert registry._ttl_from_env() == 30.0
+diff --git a/tools/registry.py b/tools/registry.py
+index 525cad5a0fb..d5f6c0256bc 100644
+--- a/tools/registry.py
++++ b/tools/registry.py
+@@ -17,6 +17,7 @@ import time
+ from dataclasses import dataclass
+ from contextlib import contextmanager
+ from contextvars import ContextVar, copy_context
++import os
+ from pathlib import Path
+ from typing import Callable, Dict, Iterable, List, Optional, Set
+ 
+@@ -266,7 +267,17 @@ _OVERRIDE_DENIED_MSG = (
+ # short grace window of the last success serves the last-good True WITHOUT caching it; a
+ # failure persisting past the window is honored so a dead backend stops advertising tools.
+ 
+-_CHECK_FN_TTL_SECONDS = 30.0
++def _ttl_from_env() -> float:
++    try:
++        return max(1.0, float(os.environ.get("HERMES_CHECK_FN_TTL_SECONDS", "30")))
++    except ValueError:
++        return 30.0
++
++
++# Default 30 s. A host whose availability inputs live in each profile's .env and config.yaml (see the
++# signature in check_fn_cache_scope) can raise it: edits there re-probe at once, so only state outside
++# the profile (a key revoked at its provider, a backend going down) waits for the TTL.
++_CHECK_FN_TTL_SECONDS = _ttl_from_env()
+ # Grace window after a success in which a failure counts as a flake; kept short
+ # so a genuinely-down backend is reflected within a couple of turns.
+ _CHECK_FN_FAILURE_GRACE_SECONDS = 60.0
+@@ -337,6 +348,19 @@ def _prune_check_fn_caches(now: float) -> None:
+             cache.pop(next(iter(cache)))
+ 
+ 
++def _profile_inputs_signature(home: Path) -> str:
++    """Stat signature of the files a profile's availability checks read (.env, config.yaml): an edit
++    changes the cache key, so a new or removed key is seen on the next turn whatever the TTL."""
++    parts = []
++    for name in (".env", "config.yaml"):
++        try:
++            st = os.stat(home / name)
++            parts.append(f"{st.st_mtime_ns}:{st.st_size}")
++        except OSError:
++            parts.append("-")
++    return ",".join(parts)
++
++
+ def check_fn_cache_scope() -> Optional[str]:
+     """Return the active profile key when availability is profile-scoped. Single-profile
+     processes keep the process-wide cache; a multiplex gateway installs a Hermes-home override
+@@ -347,7 +371,10 @@ def check_fn_cache_scope() -> Optional[str]:
+         if not serves_routed_profile():
+             return None
+         override = get_hermes_home_override()
+-        return str(Path(override).expanduser().resolve()) if override else CHECK_FN_CACHE_BYPASS
++        if not override:
++            return CHECK_FN_CACHE_BYPASS
++        home = Path(override).expanduser().resolve()
++        return f"{home}|{_profile_inputs_signature(home)}"
+     except Exception:
+         # Fail closed: bypass both cache layers rather than aliasing requests
+         # whose multiplex profile identity could not be resolved.
+-- 
+2.53.0
+

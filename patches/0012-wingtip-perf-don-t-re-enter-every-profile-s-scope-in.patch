@@ -1,7 +1,7 @@
 From 4cdaf170598dda5e132813900df374bdb754e442 Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 21:47:34 -0300
-Subject: [PATCH 12/16] wingtip: perf: don't re-enter every profile's scope in
+Subject: [PATCH 12/33] wingtip: perf: don't re-enter every profile's scope in
  the hosted-room watcher
 
 _hosted_room_worker_watcher calls ensure_hosted_service() every second,
@@ -27,7 +27,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 53 insertions(+)
 
 diff --git a/gateway/session_hosted_service.py b/gateway/session_hosted_service.py
-index 254f9c680b..a4c8890b4c 100644
+index 254f9c680b5..a4c8890b4cd 100644
 --- a/gateway/session_hosted_service.py
 +++ b/gateway/session_hosted_service.py
 @@ -313,6 +313,11 @@ async def ensure_hosted_service(runner):
@@ -43,7 +43,7 @@ index 254f9c680b..a4c8890b4c 100644
          service = getattr(authority, 'hosted_room_service', None)
          if service is None:
 diff --git a/tests/gateway/test_hosted_rooms_gateway_import.py b/tests/gateway/test_hosted_rooms_gateway_import.py
-index fd1193304a..f5a09431a8 100644
+index fd1193304ac..f5a09431a86 100644
 --- a/tests/gateway/test_hosted_rooms_gateway_import.py
 +++ b/tests/gateway/test_hosted_rooms_gateway_import.py
 @@ -120,3 +120,35 @@ def test_gateway_startup_takes_over_the_standalone_rooms(tmp_path, monkeypatch):
@@ -83,7 +83,7 @@ index fd1193304a..f5a09431a8 100644
 +    assert installed == [pending]
 +    assert pending.hosted_room_service._transport_installed is True
 diff --git a/tests/gateway/test_session_hosted_service.py b/tests/gateway/test_session_hosted_service.py
-index 3284fad4f4..849298acb1 100644
+index 3284fad4f44..849298acb11 100644
 --- a/tests/gateway/test_session_hosted_service.py
 +++ b/tests/gateway/test_session_hosted_service.py
 @@ -195,3 +195,19 @@ async def test_service_owning_no_room_never_scans_the_room_table(tmp_path, monke

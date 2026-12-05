@@ -1,0 +1,125 @@
+From 6501aafbd6ecb712c0fd30d471a91739af962652 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 12:22:49 -0300
+Subject: [PATCH 17/33] wingtip: perf: tell the root home from a profile home
+ by stat, not realpath
+
+auth._global_auth_file_path decides whether the active home is the Hermes
+root (no read-only fallback store) by resolving both paths on every call.
+Every credential read in a profile asks it: _load_global_auth_store, the
+forked-grant heal and owned_profile_reads_root_state, through load_pool,
+the provider-state loaders and the web/tool availability probes. Measured
+on the 30-profile gateway at 20 concurrent turns: 16.7 calls per turn,
+16.8 ms/turn of realpath in the profile (the largest realpath caller),
+each resolve an lstat per path component.
+
+_same_dir answers "do both paths lead to one directory now" with two
+os.stat() calls compared by device and inode, the answer resolving both
+gives; while either path cannot be stat'ed (a home not created yet) it
+compares the resolved paths as before. Nothing is memoised, so a link
+re-pointed from the root to a profile is a profile at the next call. The
+only widened case is two mount points of one directory, which are one
+directory. _global_auth_file_path: 66 -> 27 us (timeit, profile home).
+
+Test: the root has no fallback store; a link to the root is the root until
+it is re-pointed at a profile; a profile and a home not created yet read
+the root's store.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ hermes_cli/auth.py                            | 15 +++++-
+ .../hermes_cli/test_global_auth_file_path.py  | 49 +++++++++++++++++++
+ 2 files changed, 63 insertions(+), 1 deletion(-)
+ create mode 100644 tests/hermes_cli/test_global_auth_file_path.py
+
+diff --git a/hermes_cli/auth.py b/hermes_cli/auth.py
+index 1264b96e07d..adc194ce83f 100644
+--- a/hermes_cli/auth.py
++++ b/hermes_cli/auth.py
+@@ -500,7 +500,7 @@ def _global_auth_file_path() -> Optional[Path]:
+         global_root = get_default_hermes_root()
+     except Exception:
+         return None
+-    return None if _same_path(get_hermes_home(), global_root) else global_root / "auth.json"
++    return None if _same_dir(get_hermes_home(), global_root) else global_root / "auth.json"
+ 
+ 
+ def _load_global_auth_store() -> dict[str, Any]:
+@@ -548,6 +548,19 @@ def _same_path(left: Path, right: Path) -> bool:
+         return left == right
+ 
+ 
++def _same_dir(left: Path, right: Path) -> bool:
++    """Whether two directory paths lead, now, to one directory.
++
++    Compared by device and inode of two ``os.stat()`` calls: the answer resolving both paths
++    gives, without ``Path.resolve()``'s lstat of every path component. Every credential read in a
++    profile asks it (``_global_auth_file_path``), dozens of times per turn. While either path
++    cannot be stat'ed (a home not created yet) the resolved paths are compared, as before."""
++    try:
++        return os.path.samestat(os.stat(left), os.stat(right))
++    except OSError:
++        return _same_path(left, right)
++
++
+ def _is_same_auth_store(left: Path, right: Path) -> bool:
+     """True when two auth paths name ONE store rather than two copies.
+     ``_same_path`` resolves symlinks and ``..``; ``samefile`` adds hardlinks and bind-mounts
+diff --git a/tests/hermes_cli/test_global_auth_file_path.py b/tests/hermes_cli/test_global_auth_file_path.py
+new file mode 100644
+index 00000000000..c535440a1eb
+--- /dev/null
++++ b/tests/hermes_cli/test_global_auth_file_path.py
+@@ -0,0 +1,49 @@
++"""``_global_auth_file_path`` names the root store only when the active home is another directory.
++
++The answer is where the active home leads now: a link to the root is the root (no fallback store),
++the same link re-pointed at a profile reads the root's store, and a home not created yet is not
++the root."""
++
++from __future__ import annotations
++
++import pytest
++
++import hermes_cli.auth as auth_mod
++from hermes_constants import reset_hermes_home_override, set_hermes_home_override
++
++pytestmark = pytest.mark.platforms("posix")  # symlinked homes
++
++
++@pytest.fixture
++def root(tmp_path, monkeypatch):
++    root = tmp_path / "root"
++    (root / "profiles" / "coder").mkdir(parents=True)
++    (root / "config.yaml").write_text("{}\n", encoding="utf-8")
++    monkeypatch.setenv("HERMES_HOME", str(root))
++    return root
++
++
++def _global_path_under(home):
++    token = set_hermes_home_override(home)
++    try:
++        return auth_mod._global_auth_file_path()
++    finally:
++        reset_hermes_home_override(token)
++
++
++def test_root_itself_has_no_global_fallback(root):
++    assert _global_path_under(root) is None
++
++
++def test_a_link_to_the_root_is_the_root_until_it_is_repointed(root, tmp_path):
++    link = tmp_path / "linked-home"
++    link.symlink_to(root, target_is_directory=True)
++    assert _global_path_under(link) is None
++    link.unlink()
++    link.symlink_to(root / "profiles" / "coder", target_is_directory=True)
++    assert _global_path_under(link) == root / "auth.json"
++
++
++def test_a_profile_and_a_home_not_created_yet_read_the_root_store(root):
++    assert _global_path_under(root / "profiles" / "coder") == root / "auth.json"
++    assert _global_path_under(root / "profiles" / "not-yet") == root / "auth.json"
+-- 
+2.53.0
+

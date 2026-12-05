@@ -1,7 +1,7 @@
 From 5e187360f22057e94b4dcc8f49505c7f8344fcf4 Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 22:15:15 -0300
-Subject: [PATCH 14/16] wingtip: perf: probe every profile's handoff gate in
+Subject: [PATCH 14/33] wingtip: perf: probe every profile's handoff gate in
  one executor hop
 
 The handoff watcher ticks every 2 s and, on a multiplex gateway, asked
@@ -34,7 +34,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 67 insertions(+), 13 deletions(-)
 
 diff --git a/gateway/run_adapters.py b/gateway/run_adapters.py
-index eb0c4c3f54..84afa8e48b 100644
+index eb0c4c3f548..84afa8e48b9 100644
 --- a/gateway/run_adapters.py
 +++ b/gateway/run_adapters.py
 @@ -547,7 +547,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
@@ -67,7 +67,7 @@ index eb0c4c3f54..84afa8e48b 100644
                          async with _scope(profile_home):
                              await _tick(profile_name)
 diff --git a/gateway/run_idle_gates.py b/gateway/run_idle_gates.py
-index e19ba109ba..3ea5934b08 100644
+index e19ba109ba3..3ea5934b082 100644
 --- a/gateway/run_idle_gates.py
 +++ b/gateway/run_idle_gates.py
 @@ -10,7 +10,7 @@ from __future__ import annotations
@@ -98,7 +98,7 @@ index e19ba109ba..3ea5934b08 100644
 +        return [True] * len(homes)
 +    return [bool(found) for found in await offload(lambda: [gate(home) for home in homes])]
 diff --git a/tests/gateway/test_handoff_watcher_multiprofile.py b/tests/gateway/test_handoff_watcher_multiprofile.py
-index 2288eecfb0..8e2b789eee 100644
+index 2288eecfb00..8e2b789eeef 100644
 --- a/tests/gateway/test_handoff_watcher_multiprofile.py
 +++ b/tests/gateway/test_handoff_watcher_multiprofile.py
 @@ -181,6 +181,56 @@ async def test_watcher_gates_profile_scope_on_pending_handoffs(monkeypatch):

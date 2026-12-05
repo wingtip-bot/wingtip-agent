@@ -1,0 +1,150 @@
+From 43593552b133af97e0b83d158d7e4b5a18e23f58 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 12:42:51 -0300
+Subject: [PATCH 19/33] wingtip: perf: name a home's profile without resolving
+ paths that already answer
+
+hermes_constants.profile_name_for_home built (path, path.resolve()) up
+front and compared each with the root and with root.resolve(), so every
+call paid two realpaths even when the given spelling answered on the first
+check; named_profile_home built every parent Path of its argument before
+looking at the first. persistence_assembly.profile_scope and the terminal
+task keys call it 31 times per turn on the 30-profile gateway at 20
+concurrent turns: 13.4 ms/turn of realpath in the profile.
+
+The resolved spelling is now computed only when the given one names
+nothing; the root's resolved spelling only when two stats say both paths
+may lead to one directory (they cannot be equal otherwise, and an
+unstat'able path still takes the resolve); named_profile_home walks the
+parents lazily. Every answer is the one the eager version gave, in the
+same order. profile_name_for_home: 117 -> 64 us; profile_scope(): 180 ->
+125 us (timeit, 30-profile fixture).
+
+Test: names for the root, a profile, a path inside one and a profile not
+created yet; a link names where it leads now, re-pointed from the root to
+a profile and to an unrelated folder; the resolved spelling of a linked
+root is the default home.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ hermes_constants.py            | 26 ++++++++++++++++----
+ tests/test_hermes_constants.py | 43 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 65 insertions(+), 4 deletions(-)
+
+diff --git a/hermes_constants.py b/hermes_constants.py
+index b32159b1ecf..1888cecacf5 100644
+--- a/hermes_constants.py
++++ b/hermes_constants.py
+@@ -5,12 +5,13 @@ Import-safe, stdlib-only — importable from anywhere without circular-import ri
+ 
+ import contextlib
+ import errno
++import itertools
+ import os
+ import re
+ import shutil
+ import stat
+ import sys
+-from collections.abc import Callable, Mapping, MutableMapping
++from collections.abc import Callable, Iterator, Mapping, MutableMapping
+ from pathlib import Path
+ 
+ _profile_fallback_warned: bool = False
+@@ -382,7 +383,7 @@ def named_profile_home(path: str | Path) -> Path | None:
+     a default home whose path merely contains a ``profiles`` segment is not a named profile.
+     """
+     current = Path(path)
+-    for candidate in (current, *current.parents):
++    for candidate in itertools.chain((current,), current.parents):  # lazily: the first one usually answers
+         if (candidate.parent.name == "profiles" and not candidate.name.startswith(".")
+                 and _is_hermes_profiles_root(candidate.parent)):
+             return candidate
+@@ -391,6 +392,19 @@ def named_profile_home(path: str | Path) -> Path | None:
+     return None
+ 
+ 
++def _given_then_resolved(path: Path) -> Iterator[Path]:
++    yield path
++    yield path.resolve(strict=False)
++
++
++def _may_be_one_dir(left: Path, right: Path) -> bool:
++    """False only when both paths exist and lead to different directories now (two stats)."""
++    try:
++        return os.path.samestat(os.stat(left), os.stat(right))
++    except (OSError, ValueError):
++        return True
++
++
+ def profile_name_for_home(path: str | Path | None) -> str | None:
+     """Return the canonical profile id owning *path*, or ``None`` when it is not a profile home.
+ 
+@@ -402,8 +416,12 @@ def profile_name_for_home(path: str | Path | None) -> str | None:
+     current = Path(path).expanduser()
+     try:
+         default_root = get_default_hermes_root()
+-        for candidate in (current, current.resolve(strict=False)):
+-            if candidate == default_root or candidate == default_root.resolve(strict=False):
++        # The resolved spelling is only needed when the given one names nothing, and the root's
++        # only when both lead to one directory: each resolve is an lstat per path component.
++        for candidate in _given_then_resolved(current):
++            if candidate == default_root or (
++                    _may_be_one_dir(candidate, default_root)
++                    and candidate == default_root.resolve(strict=False)):
+                 return "default"
+             named = named_profile_home(candidate)
+             if named is not None:
+diff --git a/tests/test_hermes_constants.py b/tests/test_hermes_constants.py
+index 4656af18212..ab7f7868ea8 100644
+--- a/tests/test_hermes_constants.py
++++ b/tests/test_hermes_constants.py
+@@ -667,3 +667,46 @@ def test_is_launch_only_env_key_folds_case(name):
+ @pytest.mark.parametrize("name", ["HERMES_MANAGED_DIRX", "HERMES_HOMEDIR", "PATH", ""])
+ def test_is_launch_only_env_key_rejects_other_names(name):
+     assert not hermes_constants.is_launch_only_env_key(name)
++
++
++@pytest.mark.platforms("posix")  # symlinked homes
++class TestProfileNameForHomeThroughLinks:
++    """The owning profile is read from the given spelling first and from where it leads second, at
++    the moment of asking: links are followed, and re-pointing one changes the answer."""
++
++    @pytest.fixture
++    def root(self, tmp_path, monkeypatch):
++        root = tmp_path / "opt" / "data"
++        (root / "profiles" / "coder").mkdir(parents=True)
++        (root / "config.yaml").write_text("{}\n", encoding="utf-8")
++        monkeypatch.setenv("HERMES_HOME", str(root))
++        return root
++
++    def test_given_spellings(self, root):
++        from hermes_constants import profile_name_for_home
++        assert profile_name_for_home(root) == "default"
++        assert profile_name_for_home(root / "profiles" / "coder") == "coder"
++        assert profile_name_for_home(root / "profiles" / "coder" / "memories") == "coder"
++        assert profile_name_for_home(root / "profiles" / "not-yet") == "not-yet"
++
++    def test_a_link_names_the_home_it_leads_to_now(self, root, tmp_path):
++        from hermes_constants import profile_name_for_home
++        link = tmp_path / "linked-home"
++        link.symlink_to(root, target_is_directory=True)
++        assert profile_name_for_home(link) == "default"
++        link.unlink()
++        link.symlink_to(root / "profiles" / "coder", target_is_directory=True)
++        assert profile_name_for_home(link) == "coder"
++        link.unlink()
++        link.symlink_to(tmp_path, target_is_directory=True)
++        assert profile_name_for_home(link) is None
++
++    def test_the_resolved_root_spelling_is_the_default_home(self, tmp_path, monkeypatch):
++        from hermes_constants import profile_name_for_home
++        real = tmp_path / "real-root"
++        (real / "profiles" / "coder").mkdir(parents=True)
++        link = tmp_path / "root-link"
++        link.symlink_to(real, target_is_directory=True)
++        monkeypatch.setenv("HERMES_HOME", str(link))
++        assert profile_name_for_home(real) == "default"
++        assert profile_name_for_home(real / "profiles" / "coder") == "coder"
+-- 
+2.53.0
+

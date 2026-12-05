@@ -1,0 +1,69 @@
+From be7f49978a06137bd63c6322359695bf6fd85af0 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:26:37 -0300
+Subject: [PATCH 32/33] wingtip: perf: answer "was this session rotated by
+ compression?" from its list row
+
+recover_rotated_compression_session runs at every turn and asks
+_session_was_rotated_by_compression, which fetched the full SessionRecord
+(a token-count flush and the row JOINed twice to system_prompts, 26 KB of
+overflow pages on the 30-profile fixture) to test ended_at and
+end_reason. A session that is still live, the per-turn case, cannot have
+been rotated: its list row (the sessions row alone, ~10 us instead of
+~95 us on a local copy of the fixture's state.db) answers that. Only an
+ended session goes on to read the full record for its end_reason, as
+before. The legacy session_db path is unchanged.
+
+Test: on a real store, a live session, one ended for another reason and a
+missing one are not rotated; one ended by compression is. The compression
+recovery and turn-context suites pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ agent/conversation_compression_store.py         |  5 +++++
+ tests/agent/test_compression_orphan_recovery.py | 16 ++++++++++++++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/agent/conversation_compression_store.py b/agent/conversation_compression_store.py
+index 3951d16588f..e442840ff6e 100644
+--- a/agent/conversation_compression_store.py
++++ b/agent/conversation_compression_store.py
+@@ -113,6 +113,11 @@ def _session_was_rotated_by_compression(session_db: Any, session_id: str, store:
+     """Return whether another path already rotated this compression parent (read through ``store``, the writer
+     handle beside ``session_db``, when given)."""
+     if store is not None:
++        # A live session (the per-turn case) is answered by its list row; only an ended one needs the
++        # full record for its end_reason (the list row skips the full row's prompt/tool-list JOIN).
++        listed = store.sessions.list_row(session_id)
++        if listed is None or listed.ended_at is None:
++            return False
+         record = store.sessions.get(session_id)
+         return bool(record and record.ended_at is not None and record.end_reason == "compression")
+     getter = getattr(type(session_db), "get_session", None)
+diff --git a/tests/agent/test_compression_orphan_recovery.py b/tests/agent/test_compression_orphan_recovery.py
+index eb1a7616b32..c74cb3ccd8a 100644
+--- a/tests/agent/test_compression_orphan_recovery.py
++++ b/tests/agent/test_compression_orphan_recovery.py
+@@ -42,3 +42,19 @@ def test_recover_rotated_compression_session_keeps_parent_closed_with_child(
+             raise AssertionError("compression parent with child was reopened")
+     finally:
+         store.close()
++
++
++def test_only_a_session_ended_by_compression_reads_as_rotated(tmp_path):
++    from agent.conversation_compression_store import _session_was_rotated_by_compression
++
++    store = open_persistence(profile_scope(home=tmp_path))
++    try:
++        for sid in ("live", "ended", "compressed"):
++            seed_session(store, sid, "cli")
++        store.sessions.end("ended", "user_exit")
++        store.sessions.end("compressed", "compression")
++        rotated = {sid: _session_was_rotated_by_compression(None, sid, store)
++                   for sid in ("live", "ended", "compressed", "missing")}
++        assert rotated == {"live": False, "ended": False, "compressed": True, "missing": False}
++    finally:
++        store.close()
+-- 
+2.53.0
+
