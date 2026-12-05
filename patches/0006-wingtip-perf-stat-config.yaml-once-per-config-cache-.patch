@@ -1,7 +1,7 @@
 From 689b1ff16c24699bcdfb4eb6ac0a88e860359d0f Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 21:41:09 -0300
-Subject: [PATCH 06/33] wingtip: perf: stat config.yaml once per config cache
+Subject: [PATCH 06/38] wingtip: perf: stat config.yaml once per config cache
  check
 
 config_cache_version() stats config.yaml through config_version() and then

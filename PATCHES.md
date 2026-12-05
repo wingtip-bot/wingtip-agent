@@ -2,7 +2,7 @@
 
 The rule of this repository is to change Hermes Agent as little as possible.
 
-## Current state: 33 performance patches, all meant for upstream
+## Current state: 38 performance patches, all meant for upstream
 
 Hermes Agent runs from the upstream image pinned in [`UPSTREAM`](UPSTREAM)
 plus the patches in `patches/`, which only make one gateway process cheaper to
@@ -58,7 +58,8 @@ failure that does not also happen on unmodified a428f534).
 | 0016 | gateway/status.py, gateway/run_agent_cache.py | ~14 status publishes per turn with an unchanged count | #164531 |
 | 0017-0023 | auth.py, persistence/core/context.py, hermes_constants.py, hermes_cli/config.py, status phrases, delivery queue, hermes_cli/profiles.py (+ api_server) | Round 2: path resolution by stat instead of realpath (~45 ms/turn), one profile checked per /p/<name>/ request instead of the whole roster (3.1 to 0.15 ms) | not yet |
 | 0024-0032 | persistence (row conversion, lineage, session reads), locale cache, hook spill config | Round 2: linear row-to-dict, narrower session reads (~9 to ~4 full reads per turn), en.yaml parsed once per process (85 ms per profile) | not yet |
-| 0033 | tools/registry.py | check_fn verdicts keyed by the profile's .env/config signature; TTL from HERMES_CHECK_FN_TTL_SECONDS (Wingtip: 600 s) | not yet |
+| 0033 | tools/registry.py | check_fn verdicts keyed by the profile's .env/config signature; TTL from HERMES_CHECK_FN_TTL_SECONDS (Wingtip: 600 s) | no: upstream rejects new HERMES_* settings variables; local only |
+| 0034-0038 | hermes_cli/config.py, config_backend.py, config_effective.py, gateway/run_turn_runner.py, model_tools.py, left_core_migration.py, persistence sessions + session_authority | Round 3: config signatures checked once a second within a turn (another process's edit seen up to 1 s later), tool-definitions memo capped per profile, .env fingerprint by stat, session runtime counters without the full row | not yet |
 
 Measured together (30 profiles, 1.5 CPU, mock model 1.5 s, base and patched
 interleaved): saturation 1.9 to 3.2 turns/s (+70%); c20 p50 9.5 to 5.7 s; CPU
@@ -67,3 +68,5 @@ per turn 0.63 to 0.41 s; 100 loaded profiles idle 0.97 to 0.11 core and c20
 
 Round 2 (0017-0033), measured against round 1 alone (30 profiles, 1.5 CPU, 1.5 s mock, interleaved):
 c20 3.23 to 3.79 turns/s (+17%), CPU per turn -13 to -15%; with a new conversation per message +15 to +22%.
+
+Round 3 (0034-0038), against rounds 1-2 (30 profiles, 1.5 CPU, 1.5 s mock, interleaved): new conversation per message c20 3.83 to 4.23 turns/s (+10%), CPU per message -12 to -14%; reused conversations c20 +17%.

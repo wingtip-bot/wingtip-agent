@@ -1,7 +1,7 @@
 From 3cb5ca9c45580fd2fe790c3c452db2ee991e2ffa Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 12:47:02 -0300
-Subject: [PATCH 22/33] wingtip: perf: resolve the delivery-queue files once
+Subject: [PATCH 22/38] wingtip: perf: resolve the delivery-queue files once
  per housekeeping tick
 
 DeliveryQueueWatch polls every served profile's cron/deliveries.db (and

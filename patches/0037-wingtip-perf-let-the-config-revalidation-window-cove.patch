@@ -1,0 +1,212 @@
+From 6f943652bbb38a62f98785082363269e5618cef2 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 16:52:25 -0300
+Subject: [PATCH 37/38] wingtip: perf: let the config revalidation window cover
+ raw and effective reads
+
+After the window, the remaining config signature checks in a gateway
+turn came from read_raw_config() (one config_cache_version stat per
+call) and load_user_config_effective() (the gateway's
+_load_gateway_config and logging setup: two stats per call under
+_CONFIG_LOCK): ~7 ms of the turn's CPU in the 30-profile profile.
+
+Apply the same rule to both caches: inside a window, an entry this
+window validated less than a second ago (the same entry object, no
+config write since) is served without re-statting. The helpers are now
+keyed by cache name and path. load_user_config_effective still checks
+the ${VAR} snapshot on every hit and still re-validates the root shape
+for a fail_closed caller the entry has not vouched for.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ hermes_cli/config.py                          | 53 ++++++++++++-------
+ hermes_cli/config_effective.py                | 11 +++-
+ .../test_config_revalidation_window.py        | 46 ++++++++++++++++
+ 3 files changed, 90 insertions(+), 20 deletions(-)
+
+diff --git a/hermes_cli/config.py b/hermes_cli/config.py
+index 28ddd32c609..689d24fb484 100644
+--- a/hermes_cli/config.py
++++ b/hermes_cli/config.py
+@@ -1720,9 +1720,16 @@ def _read_raw_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
+     # every cached read for the duration). A lost race just falls through to the locked re-check.
+     try:
+         config_path = get_config_path()
++        path_key = str(config_path)
++        cached = _RAW_CONFIG_CACHE.get(path_key)
++        trusted = _window_trusted_sig("raw", path_key, cached)
++        if trusted is not None:
++            return _copy_config_tree(cached[len(trusted)]) if want_deepcopy else cached[len(trusted)]
+         cache_key = config_cache_version(config_path)
+-        hit = _raw_config_cache_hit(str(config_path), cache_key)
++        hit = _raw_config_cache_hit(path_key, cache_key)
+         if hit is not None:
++            _window_trust("raw", path_key, cached if cached is not None and cached[len(cache_key)] is hit else None,
++                          cache_key)
+             return _copy_config_tree(hit) if want_deepcopy else hit
+     except Exception:
+         pass
+@@ -2132,8 +2139,8 @@ def _load_config_entry_hit(path_key: str, cached: Optional[tuple[Any, ...]], cac
+     return None
+ 
+ 
+-# A revalidation window (see ``config_revalidation_window``): path -> (cache entry, signature
+-# length, config write generation, monotonic deadline) for each config this window has checked.
++# A revalidation window (see ``config_revalidation_window``): (cache name, path) -> (cache entry,
++# signature length, config write generation, monotonic deadline) for each entry it validated.
+ _CONFIG_WINDOW: contextvars.ContextVar[Optional[dict[str, tuple[Any, ...]]]] = contextvars.ContextVar(
+     "hermes_config_revalidation_window", default=None)
+ # How long a window trusts a signature it checked. Short enough that an edit made by another process
+@@ -2143,9 +2150,9 @@ _CONFIG_WINDOW_TRUST_S = 1.0
+ 
+ @contextmanager
+ def config_revalidation_window():
+-    """Within the block, a cached ``load_config()`` / ``load_config_readonly()`` that this block
+-    validated against the config files' signatures less than ``_CONFIG_WINDOW_TRUST_S`` ago is served
+-    without checking them again.
++    """Within the block, a cached ``load_config()`` / ``load_config_readonly()``, ``read_raw_config()``
++    or ``load_user_config_effective()`` result that this block validated against the config files'
++    signatures less than ``_CONFIG_WINDOW_TRUST_S`` ago is served without checking them again.
+ 
+     Every cache hit otherwise stats ``config.yaml`` and the managed ``config.yaml``: a gateway turn
+     loads the config ~80 times, and under load each GIL-releasing stat costs far more CPU than its
+@@ -2166,15 +2173,26 @@ def config_revalidation_window():
+         _CONFIG_WINDOW.reset(token)
+ 
+ 
+-def _windowed_config_hit(window: dict[str, tuple[Any, ...]], path_key: str,
+-                         cached: tuple[Any, ...]) -> Optional[dict[str, Any]]:
+-    """The cached config for ``path_key`` if this window checked ``cached``'s signature recently, no
+-    config write happened since, and ``cached`` is still the published entry; else ``None``."""
+-    seen = window.get(path_key)
+-    if (seen is None or seen[0] is not cached or seen[2] != config_write_generation()
++def _window_trusted_sig(cache: str, path_key: str, entry: Optional[tuple[Any, ...]]) -> Optional[tuple[Any, ...]]:
++    """Inside a revalidation window: the signature of *entry* (the entry *cache* publishes for
++    ``path_key``) when this window validated that very entry less than ``_CONFIG_WINDOW_TRUST_S``
++    ago and no config write happened since; else ``None`` (check the files)."""
++    window = _CONFIG_WINDOW.get()
++    if window is None or entry is None:
++        return None
++    seen = window.get((cache, path_key))
++    if (seen is None or seen[0] is not entry or seen[2] != config_write_generation()
+             or time.monotonic() >= seen[3]):
+         return None
+-    return _load_config_entry_hit(path_key, cached, cached[:seen[1]])
++    return entry[:seen[1]]
++
++
++def _window_trust(cache: str, path_key: str, entry: Optional[tuple[Any, ...]], sig: tuple[Any, ...]) -> None:
++    """Inside a revalidation window: record that *entry* was just validated against *sig*."""
++    window = _CONFIG_WINDOW.get()
++    if window is not None and entry is not None:
++        window[(cache, path_key)] = (entry, len(sig), config_write_generation(),
++                                     time.monotonic() + _CONFIG_WINDOW_TRUST_S)
+ 
+ 
+ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
+@@ -2191,14 +2209,13 @@ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
+         path_key = str(config_path)
+         cached = _LOAD_CONFIG_CACHE.get(path_key)
+         if cached is not None:
+-            window = _CONFIG_WINDOW.get()
+-            hit = _windowed_config_hit(window, path_key, cached) if window is not None else None
++            trusted = _window_trusted_sig("load", path_key, cached)
++            hit = _load_config_entry_hit(path_key, cached, trusted) if trusted is not None else None
+             if hit is None:
+                 _, fast_sig = _load_config_cache_sig(config_path)
+                 hit = _load_config_entry_hit(path_key, cached, fast_sig)
+-                if hit is not None and window is not None and not isinstance(hit, FailedConfigRead):
+-                    window[path_key] = (cached, len(fast_sig), config_write_generation(),
+-                                        time.monotonic() + _CONFIG_WINDOW_TRUST_S)
++                if hit is not None and not isinstance(hit, FailedConfigRead):
++                    _window_trust("load", path_key, cached, fast_sig)
+             if hit is not None:
+                 return _copy_config_tree(hit) if want_deepcopy else hit
+     except Exception:
+diff --git a/hermes_cli/config_effective.py b/hermes_cli/config_effective.py
+index c827e1e930d..cef39744948 100644
+--- a/hermes_cli/config_effective.py
++++ b/hermes_cli/config_effective.py
+@@ -73,8 +73,14 @@ def load_user_config_effective(config_path: Optional[Path] = None, *, fail_close
+         config_path = _config.get_config_path()
+     path_key = str(config_path)
+     with _config._CONFIG_LOCK:
+-        user_sig, cache_sig = _config._load_config_cache_sig(config_path)
+         cached = _EFFECTIVE_CACHE.get(path_key)
++        # Inside a revalidation window, an entry this window validated moments ago is not re-statted.
++        trusted = _config._window_trusted_sig("effective", path_key, cached)
++        if trusted is not None and all(
++                _config._env_ref_lookup(k) == v for k, v in cached[len(trusted) + 1].items()):
++            if not fail_closed or cached[len(trusted) + 2] is True:
++                return copy.deepcopy(cached[len(trusted)])
++        user_sig, cache_sig = _config._load_config_cache_sig(config_path)
+         n = len(cache_sig) if cache_sig is not None else 0
+         if cached is not None and cache_sig is not None and cached[:n] == cache_sig:
+             if all(_config._env_ref_lookup(k) == v for k, v in cached[n + 1].items()):
+@@ -83,7 +89,8 @@ def load_user_config_effective(config_path: Optional[Path] = None, *, fail_close
+                     loaded = read_config_doc(config_path)
+                     if loaded is not None and not isinstance(loaded, dict):
+                         raise TypeError("config.yaml root is not a mapping")
+-                    _EFFECTIVE_CACHE[path_key] = (*cached[:n + 2], True)
++                    cached = _EFFECTIVE_CACHE[path_key] = (*cached[:n + 2], True)
++                _config._window_trust("effective", path_key, cached, cache_sig)
+                 return copy.deepcopy(cached[n])
+ 
+         raw: dict[str, Any] = {}
+diff --git a/tests/hermes_cli/test_config_revalidation_window.py b/tests/hermes_cli/test_config_revalidation_window.py
+index febd259f65a..252c8383fd9 100644
+--- a/tests/hermes_cli/test_config_revalidation_window.py
++++ b/tests/hermes_cli/test_config_revalidation_window.py
+@@ -173,3 +173,49 @@ def test_copied_context_shares_the_window_and_other_threads_do_not(home, config_
+         t.start()
+         t.join()
+         assert len(config_stats) == 2
++
++
++def test_raw_and_effective_reads_check_once_and_see_own_writes(home, config_stats):
++    from hermes_cli.config_effective import load_user_config_effective
++
++    readers = (config_mod.read_raw_config_readonly, config_mod.read_raw_config, load_user_config_effective)
++    for reader in readers:
++        reader()
++    config_stats.clear()
++    with config_mod.config_revalidation_window():
++        for _ in range(5):
++            for reader in readers:
++                assert reader()["model"]["default"] == "aaaa-route"
++        assert len(config_stats) == 2  # raw and effective: one check each (the effective one shares none)
++        write_config_key(home / "config.yaml", "model.default", "bbbb-route")
++        for reader in readers:
++            assert reader()["model"]["default"] == "bbbb-route"
++
++
++def test_raw_and_effective_reads_see_out_of_band_edits_after_the_trust(home, monkeypatch):
++    from hermes_cli.config_effective import load_user_config_effective
++
++    clock = [1000.0]
++    monkeypatch.setattr(config_mod.time, "monotonic", lambda: clock[0])
++    readers = (config_mod.read_raw_config_readonly, load_user_config_effective)
++    for reader in readers:
++        reader()
++    with config_mod.config_revalidation_window():
++        for reader in readers:
++            assert reader()["model"]["default"] == "aaaa-route"
++        _edit_out_of_band(home / "config.yaml", "model:\n  default: iiii-route\n")
++        clock[0] += config_mod._CONFIG_WINDOW_TRUST_S
++        for reader in readers:
++            assert reader()["model"]["default"] == "iiii-route"
++
++
++def test_effective_env_change_is_seen_inside_the_window(home, monkeypatch):
++    from hermes_cli.config_effective import load_user_config_effective
++
++    (home / "config.yaml").write_text("model:\n  default: ${WINDOW_TEST_MODEL}\n", encoding="utf-8")
++    monkeypatch.setenv("WINDOW_TEST_MODEL", "jjjj-route")
++    load_user_config_effective()
++    with config_mod.config_revalidation_window():
++        assert load_user_config_effective()["model"]["default"] == "jjjj-route"
++        monkeypatch.setenv("WINDOW_TEST_MODEL", "kkkk-route")
++        assert load_user_config_effective()["model"]["default"] == "kkkk-route"
+-- 
+2.53.0
+

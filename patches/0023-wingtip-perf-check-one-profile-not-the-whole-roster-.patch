@@ -1,7 +1,7 @@
 From e436384710e1c09615d2e6df2d867ae95fa6481a Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 12:57:42 -0300
-Subject: [PATCH 23/33] wingtip: perf: check one profile, not the whole roster,
+Subject: [PATCH 23/38] wingtip: perf: check one profile, not the whole roster,
  for each /p/<name>/ request
 
 A multiplexing gateway's api_server validates every /p/<name>/ request

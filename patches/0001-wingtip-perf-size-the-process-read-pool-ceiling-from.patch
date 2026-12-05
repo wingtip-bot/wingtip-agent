@@ -1,7 +1,7 @@
 From c9a5d52c4edd9b7d91c186293f61e7b7e43e53d2 Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 21:30:38 -0300
-Subject: [PATCH 01/33] wingtip: perf: size the process read-pool ceiling from
+Subject: [PATCH 01/38] wingtip: perf: size the process read-pool ceiling from
  RLIMIT_NOFILE
 
 The process-wide ceiling on pooled read connections was a fixed 24, sized

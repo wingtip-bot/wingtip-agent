@@ -1,0 +1,159 @@
+From 2c96caa755fa2709edab9dbe0cb5002d1f525394 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 16:41:05 -0300
+Subject: [PATCH 35/38] wingtip: perf: cap the tool-definitions memo per
+ profile, not per process
+
+get_tool_definitions() memoizes its result under a key that includes
+the profile scope (a multiplex gateway keys every profile apart), but
+the FIFO cap of 8 entries was process-wide. A gateway serving 30
+profiles evicted each profile's entry long before that profile's next
+turn, so every new session (Wingtip opens one per message) re-walked
+the registry and re-ran the check_fn filter: ~5 ms of CPU per agent
+build in the 30-profile profile.
+
+Apply the cap of 8 per profile scope (moved to the key's first item so
+the eviction can read it), with a total bound of 512 entries across
+scopes. Single-profile processes see exactly the old behaviour (one
+scope, cap 8). Entries still expire with their check_fn verdicts and
+every other key component is unchanged, so no result is reused that
+was not reused before within a scope; nothing crosses scopes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ model_tools.py                                | 36 ++++++++++++-----
+ ...st_get_tool_definitions_cache_isolation.py | 39 ++++++++++++++++++-
+ 2 files changed, 65 insertions(+), 10 deletions(-)
+
+diff --git a/model_tools.py b/model_tools.py
+index c13b70fe4a5..acc8c10dc22 100644
+--- a/model_tools.py
++++ b/model_tools.py
+@@ -198,13 +198,17 @@ _LEGACY_TOOLSET_MAP = {
+ _tool_defs_cache: dict[tuple, list[dict[str, Any]]] = {}
+ _tool_defs_expiry: dict[tuple, float] = {}  # cache key -> time.monotonic() deadline
+ _tool_defs_cache_lock = threading.Lock()
+-# FIFO cap: 8 covers a long-lived gateway's warm set of platform/toolset combos.
++# FIFO cap per profile scope: 8 covers one profile's warm set of platform/toolset combos.
+ # Hard cap on memoized get_tool_definitions() results. A long-lived Gateway process sees many distinct
+ # toolset/config fingerprints over its lifetime (per-session toolset sets, config edits, kanban-task
+ # toggles); without a bound the cache grows unboundedly. 8 comfortably covers the warm working set (the
+ # handful of distinct platform/toolset combos a gateway actually serves) while keeping the cap small.
+-# (#19251)
++# (#19251) The cap is per profile scope (the key's first item): a multiplex gateway keys every
++# profile apart, and one cap shared by 30 profiles evicted each entry before its profile's next turn,
++# so every new session paid the full registry walk.
+ _TOOL_DEFS_CACHE_MAX = 8
++# Bound across all scopes (a gateway serving hundreds of profiles keeps its busiest ones).
++_TOOL_DEFS_CACHE_MAX_TOTAL = 512
+ 
+ 
+ def _clear_tool_defs_cache() -> None:
+@@ -214,6 +218,21 @@ def _clear_tool_defs_cache() -> None:
+         _tool_defs_expiry.clear()
+ 
+ 
++def _evict_tool_defs_for(cache_key: tuple) -> None:
++    """Make room for *cache_key*: drop its scope's oldest entry at the per-scope cap, else the
++    oldest entry overall at the total cap. Caller holds the lock."""
++    scope = cache_key[0]
++    same_scope = [key for key in _tool_defs_cache if key[0] == scope]
++    if len(same_scope) >= _TOOL_DEFS_CACHE_MAX:
++        evicted = same_scope[0]
++    elif len(_tool_defs_cache) >= _TOOL_DEFS_CACHE_MAX_TOTAL:
++        evicted = next(iter(_tool_defs_cache))
++    else:
++        return
++    _tool_defs_cache.pop(evicted)
++    _tool_defs_expiry.pop(evicted, None)
++
++
+ def _live_tool_defs_entry(cache_key: tuple) -> Optional[list[dict[str, Any]]]:
+     """The memoized list for *cache_key* unless missing or past its verdict expiry. Caller holds the lock."""
+     cached = _tool_defs_cache.get(cache_key)
+@@ -254,10 +273,8 @@ def get_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disabled_
+         with _tool_defs_cache_lock:
+             cached = _live_tool_defs_entry(cache_key)  # another thread may have filled it meanwhile
+             if cached is None:
+-                if cache_key not in _tool_defs_cache and len(_tool_defs_cache) >= _TOOL_DEFS_CACHE_MAX:
+-                    evicted = next(iter(_tool_defs_cache))
+-                    _tool_defs_cache.pop(evicted)
+-                    _tool_defs_expiry.pop(evicted, None)
++                if cache_key not in _tool_defs_cache:
++                    _evict_tool_defs_for(cache_key)
+                 _tool_defs_cache[cache_key] = cached = result
+                 _tool_defs_expiry[cache_key] = verdict_expiry[0]
+     else:
+@@ -288,11 +305,12 @@ def _tool_defs_cache_key(
+     except (FileNotFoundError, OSError, ImportError):
+         cfg_fp = None
+     from tools.environments.sandbox_scope import hosted_scope
+-    return (
+-        registry.current_scope_key(), frozenset(enabled_toolsets) if enabled_toolsets is not None else None,
++    return (  # profile scope first: the cache's per-scope cap reads it there
++        profile_scope, registry.current_scope_key(),
++        frozenset(enabled_toolsets) if enabled_toolsets is not None else None,
+         frozenset(disabled_toolsets) if disabled_toolsets else None, registry._generation, cfg_fp,
+         bool(os.environ.get("HERMES_KANBAN_TASK")), bool(skip_tool_search_assembly),
+-        _is_delegated_child_context(), _is_dispatcher_owned_worker(), profile_scope, check_fn_cache_epoch(),
++        _is_delegated_child_context(), _is_dispatcher_owned_worker(), check_fn_cache_epoch(),
+         hosted_scope() is not None,
+     )
+ 
+diff --git a/tests/test_get_tool_definitions_cache_isolation.py b/tests/test_get_tool_definitions_cache_isolation.py
+index 893a0844e4b..bc7340660ba 100644
+--- a/tests/test_get_tool_definitions_cache_isolation.py
++++ b/tests/test_get_tool_definitions_cache_isolation.py
+@@ -89,7 +89,8 @@ class TestQuietModeCacheIsolation:
+ 
+         monkeypatch.setattr(model_tools, "_compute_tool_definitions", compute)
+         for index in range(model_tools._TOOL_DEFS_CACHE_MAX):
+-            model_tools._tool_defs_cache[("old", index)] = []
++            # Same profile scope (None: not a multiplex gateway) as the concurrent misses below.
++            model_tools._tool_defs_cache[(None, "old", index)] = []
+ 
+         with ThreadPoolExecutor(max_workers=2) as pool:
+             futures = [
+@@ -103,3 +104,39 @@ class TestQuietModeCacheIsolation:
+             assert [future.result(timeout=2) for future in futures] == [[], []]
+ 
+         assert len(model_tools._tool_defs_cache) == model_tools._TOOL_DEFS_CACHE_MAX
++
++
++class TestPerProfileScopeCap:
++    """The cap applies per profile scope (the key's first item): a multiplex gateway serving more
++    profiles than the cap must not evict one profile's entry with another's."""
++
++    def test_other_scopes_do_not_evict_a_profiles_entries(self):
++        cap = model_tools._TOOL_DEFS_CACHE_MAX
++        model_tools._tool_defs_cache[("/profiles/a", "warm")] = []
++        for index in range(cap * 3):
++            model_tools._evict_tool_defs_for((f"/profiles/p{index}", "x"))
++            model_tools._tool_defs_cache[(f"/profiles/p{index}", "x")] = []
++        assert ("/profiles/a", "warm") in model_tools._tool_defs_cache
++
++    def test_a_scope_keeps_at_most_the_cap(self):
++        cap = model_tools._TOOL_DEFS_CACHE_MAX
++        model_tools._tool_defs_cache[("/profiles/b", "other")] = []
++        for index in range(cap + 3):
++            key = ("/profiles/a", index)
++            model_tools._evict_tool_defs_for(key)
++            model_tools._tool_defs_cache[key] = []
++        same = [k for k in model_tools._tool_defs_cache if k[0] == "/profiles/a"]
++        assert same == [("/profiles/a", index) for index in range(3, cap + 3)]  # oldest went first
++        assert ("/profiles/b", "other") in model_tools._tool_defs_cache
++
++    def test_total_cap_bounds_all_scopes(self, monkeypatch):
++        monkeypatch.setattr(model_tools, "_TOOL_DEFS_CACHE_MAX_TOTAL", 5)
++        for index in range(12):
++            key = (f"/profiles/p{index}", "x")
++            model_tools._evict_tool_defs_for(key)
++            model_tools._tool_defs_cache[key] = []
++        assert list(model_tools._tool_defs_cache) == [(f"/profiles/p{index}", "x") for index in range(7, 12)]
++
++    def test_the_key_leads_with_the_profile_scope(self, monkeypatch):
++        monkeypatch.setattr(model_tools, "check_fn_cache_scope", lambda: "/profiles/a")
++        assert model_tools._tool_defs_cache_key(None, None, False)[0] == "/profiles/a"
+-- 
+2.53.0
+

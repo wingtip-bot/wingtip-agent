@@ -1,7 +1,7 @@
 From 67b0a38799c72ae7e0198186ecf00f77942beb3c Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 13:23:35 -0300
-Subject: [PATCH 30/33] wingtip: perf: read model_config and fork identity
+Subject: [PATCH 30/38] wingtip: perf: read model_config and fork identity
  without the full session row
 
 Two store reads fetched the whole session with get_session (a token-count

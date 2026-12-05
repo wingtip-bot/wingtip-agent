@@ -1,7 +1,7 @@
 From 4e617659f7f788bbaa01e2693eb4b9b9c3b1db7e Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 13:11:17 -0300
-Subject: [PATCH 25/33] wingtip: perf: walk compression lineage on the five
+Subject: [PATCH 25/38] wingtip: perf: walk compression lineage on the five
  columns a hop reads
 
 get_compression_lineage and _is_compression_child_row read each session

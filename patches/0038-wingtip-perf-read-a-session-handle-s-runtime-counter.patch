@@ -1,0 +1,195 @@
+From c96b6e1a7fe6997bca6b9a63837352c02bcd4adc Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 17:04:00 -0300
+Subject: [PATCH 38/38] wingtip: perf: read a session handle's runtime counters
+ without the full row
+
+SessionAuthority._handle() builds the SessionHandle every event-stream
+publish presents (three times per API turn: claim, settlement, observe),
+on the event loop. It read the whole SessionRecord through
+sessions.get(): a token-delta flush, the row JOINed twice to
+system_prompts for the stored prompt and tool list (~27 KB of overflow
+pages per row on the 30-profile fixture) and a ~40-column row-to-dict
+conversion, to use two integers and the row's existence.
+
+Add sessions.runtime_counters(session_id): the row's runtime_revision
+and runtime_generation (None when the row is gone), read from the
+sessions row alone (7 us vs 41 us per read idle; the difference grows
+under load), and use it in _handle. The counters are the same committed
+columns the full row reads; the token flush get() runs only applies
+usage deltas, never the runtime counters.
+
+The verb is added to the SessionRepository protocol, the SQLite
+repository and the contract reference, with contract cases (missing
+row, ended row, and a revision bump seen like the full row sees it).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gateway/session_authority.py                       |  3 ++-
+ persistence/conversation/sessions.py               | 13 +++++++++++++
+ persistence/sqlite/conversation/sessions.py        | 13 ++++++++++++-
+ .../_reference/conversation/sessions_listing.py    |  9 +++++++++
+ .../authority/test_admission_lifecycle_contract.py |  4 ++++
+ .../conversation/test_session_reads_contract.py    | 14 ++++++++++++++
+ 6 files changed, 54 insertions(+), 2 deletions(-)
+
+diff --git a/gateway/session_authority.py b/gateway/session_authority.py
+index 68699d28367..1b086e017a4 100644
+--- a/gateway/session_authority.py
++++ b/gateway/session_authority.py
+@@ -351,7 +351,8 @@ class SessionAuthority:
+         return sorted(rows.values(), key=lambda row: row['seq'])
+ 
+     def _handle(self, ref):
+-        row = authority_persistence(self).sessions.get(ref.session_id)
++        # The two counters only: the full row (``sessions.get``) JOINs the stored prompt and tool list.
++        row = authority_persistence(self).sessions.runtime_counters(ref.session_id)
+         if row is None:  # deleted after ``authorize``: the commit lands before the retirement runs
+             raise AuthorityRefusal('not_found')
+         pending = self._pending_rows(ref)
+diff --git a/persistence/conversation/sessions.py b/persistence/conversation/sessions.py
+index 5e99f38cd11..df41b89898c 100644
+--- a/persistence/conversation/sessions.py
++++ b/persistence/conversation/sessions.py
+@@ -78,6 +78,7 @@ __all__ = [
+     "SessionLineageKind",
+     "SessionListEntry",
+     "SessionListRow",
++    "SessionRuntimeCounters",
+     "SessionOrder",
+     "SessionQuery",
+     "SessionRecencyEntry",
+@@ -595,6 +596,14 @@ class SessionListRow:
+     archived: bool
+ 
+ 
++@dataclass(frozen=True, slots=True)
++class SessionRuntimeCounters:
++    """A row's runtime CAS counters (``SessionRecord.runtime_revision`` / ``runtime_generation``)."""
++
++    runtime_revision: int
++    runtime_generation: int
++
++
+ @dataclass(frozen=True, slots=True)
+ class SessionRecencyEntry:
+     """One row with its ``last_active``: the newest of the activity stamp and the transcript's rows, else ``started_at``, each counted only inside the trusted epoch window; ``None`` when no cell is trusted."""
+@@ -1194,6 +1203,10 @@ class SessionRepository(Protocol):
+         """The picker columns of one row."""
+         ...
+ 
++    def runtime_counters(self, session_id: SessionId) -> Optional[SessionRuntimeCounters]:
++        """One row's runtime revision and generation; ``None`` when the row does not exist."""
++        ...
++
+     def summary(self, session_id: SessionId, *, compact_rows: bool = False) -> Optional[SessionListEntry]:
+         """One row with the listing facets, unprojected."""
+         ...
+diff --git a/persistence/sqlite/conversation/sessions.py b/persistence/sqlite/conversation/sessions.py
+index 5f5696a2312..333aa87301a 100644
+--- a/persistence/sqlite/conversation/sessions.py
++++ b/persistence/sqlite/conversation/sessions.py
+@@ -20,7 +20,7 @@ from persistence.conversation.sessions import (
+     RecentSessionEntry, ReplaceSessionConfig, RosterSession, RosterSessions, RosterWorker, RuntimeLock,
+     SessionCountQuery, SessionCwdUsage, SessionEdge, SessionExists, SessionFacetEntry, SessionLifecycleStatus,
+     SessionLineageKind, SessionListEntry, SessionListRow, SessionOrder, SessionQuery, SessionRecencyEntry,
+-    SessionRecord, SessionWindow, SkillScaffoldedSession, TitleConflict, TitleSource, is_corrupt_model_config,
++    SessionRecord, SessionRuntimeCounters, SessionWindow, SkillScaffoldedSession, TitleConflict, TitleSource, is_corrupt_model_config,
+ )
+ from session_rules import onboarding_flow
+ from session_rules.legacy_local import same_owner
+@@ -899,6 +899,17 @@ class SQLiteSessionRepository:
+             archived=bool(row["archived"]),
+         )
+ 
++    def runtime_counters(self, session_id: SessionId) -> Optional[SessionRuntimeCounters]:
++        """Two columns of the row alone: ``get`` would flush token deltas and JOIN the stored prompt."""
++        holder = self._store.holder()
++        with refusals(holder, session_id):
++            row = holder._read_one(
++                "SELECT runtime_revision, runtime_generation FROM sessions WHERE id = ?", (session_id,))
++        if row is None:
++            return None
++        return SessionRuntimeCounters(
++            runtime_revision=int(row["runtime_revision"] or 0), runtime_generation=int(row["runtime_generation"] or 0))
++
+     def summary(self, session_id: SessionId, *, compact_rows: bool = False) -> Optional[SessionListEntry]:
+         holder = self._store.holder()
+         with refusals(holder, session_id):
+diff --git a/tests/contracts/_reference/conversation/sessions_listing.py b/tests/contracts/_reference/conversation/sessions_listing.py
+index 50f3847b119..b9d65e8372d 100644
+--- a/tests/contracts/_reference/conversation/sessions_listing.py
++++ b/tests/contracts/_reference/conversation/sessions_listing.py
+@@ -45,6 +45,7 @@ from persistence.conversation.sessions import (
+     SessionQuery,
+     SessionRecencyEntry,
+     SessionRecord,
++    SessionRuntimeCounters,
+     SessionWindow,
+     SkillScaffoldedSession,
+ )
+@@ -403,6 +404,14 @@ class SessionListingMixin:
+             archived=record.archived,
+         )
+ 
++    def runtime_counters(self, session_id: SessionId) -> Optional[SessionRuntimeCounters]:
++        scope = self._backend.scope
++        row = self._table(scope).get(session_id)
++        if row is None:
++            return None
++        record = self._listed_record(scope, row)
++        return SessionRuntimeCounters(runtime_revision=record.runtime_revision, runtime_generation=record.runtime_generation)
++
+     # ── counts ────────────────────────────────────────────────────────────
+ 
+     def _counted(self, scope: ProfileScope, query: SessionCountQuery) -> list[dict[str, Any]]:
+diff --git a/tests/contracts/authority/test_admission_lifecycle_contract.py b/tests/contracts/authority/test_admission_lifecycle_contract.py
+index 1a58fe4b50c..a54b24c4d1d 100644
+--- a/tests/contracts/authority/test_admission_lifecycle_contract.py
++++ b/tests/contracts/authority/test_admission_lifecycle_contract.py
+@@ -160,6 +160,10 @@ def test_mark_unknown_fences_the_owner_and_settles_transfers_as_unknown(backend,
+                                          transfers={steered.admission_id: True}) == "unknown"
+     assert store.admissions.get(admission_id=steered.admission_id).outcome == "interrupted"
+     assert store.sessions.get(SESSION).runtime_revision == revision + 1
++    # CONTRACT: the narrow runtime-counters read sees the bump the full row sees.
++    counters = store.sessions.runtime_counters(SESSION)
++    assert (counters.runtime_revision, counters.runtime_generation) == (
++        revision + 1, store.sessions.get(SESSION).runtime_generation)
+     # CONTRACT: a row already unknown or terminal answers its status without writing.
+     assert store.admissions.mark_unknown(epoch=epoch, admission_id=head.admission_id, generation=claimed.generation) == "unknown"
+     assert store.sessions.get(SESSION).runtime_revision == revision + 1
+diff --git a/tests/contracts/conversation/test_session_reads_contract.py b/tests/contracts/conversation/test_session_reads_contract.py
+index ae9a88ec3fc..19d9c4d8c2c 100644
+--- a/tests/contracts/conversation/test_session_reads_contract.py
++++ b/tests/contracts/conversation/test_session_reads_contract.py
+@@ -20,6 +20,7 @@ from persistence.conversation.sessions import (
+     SessionLineageKind,
+     SessionListRow,
+     SessionQuery,
++    SessionRuntimeCounters,
+     SessionWindow,
+     TitleConflict,
+     TitleSource,
+@@ -269,6 +270,19 @@ def test_list_row_is_the_picker_columns_of_the_row(backend, scope_a):
+     assert store_a.sessions.list_row(SessionId("lr-missing")) is None
+ 
+ 
++def test_runtime_counters_are_the_rows_runtime_columns(backend, scope_a):
++    store_a = backend.open(scope_a)
++    sid = SessionId("rc-1")
++    store_a.sessions.create(_new("rc-1", source="api_server", model="m1"))
++    store_a.sessions.end(sid, "cli_close")
++    row = store_a.sessions.get(sid)
++    # CONTRACT: the runtime counters read what the full row reads, ended rows included; a missing row reads None.
++    assert store_a.sessions.runtime_counters(sid) == SessionRuntimeCounters(
++        runtime_revision=row.runtime_revision, runtime_generation=row.runtime_generation,
++    )
++    assert store_a.sessions.runtime_counters(SessionId("rc-missing")) is None
++
++
+ # ── the live listing ──────────────────────────────────────────────────────────
+ 
+ 
+-- 
+2.53.0
+

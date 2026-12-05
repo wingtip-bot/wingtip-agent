@@ -1,7 +1,7 @@
 From b41faa4095c124bd6f8dc34d6011f44aa11f069f Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 12:42:50 -0300
-Subject: [PATCH 18/33] wingtip: perf: resolve a profile scope's folder once
+Subject: [PATCH 18/38] wingtip: perf: resolve a profile scope's folder once
  while its path leads there
 
 ProfileScope resolves its folder when built, and persistence_assembly

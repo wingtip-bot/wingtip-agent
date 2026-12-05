@@ -1,0 +1,416 @@
+From 4f218c0d7328c502058c28976988fa92e3c3353f Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 16:38:56 -0300
+Subject: [PATCH 34/38] wingtip: perf: check config signatures once a second
+ within a gateway turn
+
+A gateway turn calls load_config()/load_config_readonly() about 80 times.
+Each cache hit re-stats config.yaml and the managed config.yaml (and
+re-routes the backend) to validate the cached tree. Alone a stat is a
+few microseconds, but under concurrent turns every GIL-releasing
+syscall pays a GIL hand-off: measured at 20 concurrent turns, a cache
+check cost ~0.2 ms of thread CPU, ~25 ms per turn in the profile
+(8% of the turn's CPU).
+
+Add config_revalidation_window(): within it, a cache entry this window
+validated less than a second ago is served without re-statting. The
+gateway opens one per turn in TurnRunner.run_sync; contexts copied
+from it (tool and agent worker threads) share it.
+
+Why it is safe:
+- a write this process makes through the config writer bumps
+  config_write_generation(), which retires everything a window trusts;
+- a re-parse by any reader replaces the cache entry, and the window
+  only trusts the entry object it validated;
+- the ${VAR} snapshot is still checked on every hit, and failed reads
+  (FailedConfigRead) are never trusted;
+- entries are keyed by config path, so one profile's check never
+  vouches for another profile's config;
+- outside a window (CLI, TUI, tests, every other caller) nothing
+  changes. The only relaxation is an edit by another process (or a
+  tool's subprocess) mid-turn, seen up to one second later, i.e. by the
+  turn's next model call.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gateway/run_turn_runner.py                    |   3 +
+ hermes_cli/config.py                          |  68 ++++++-
+ hermes_cli/config_backend.py                  |  28 ++-
+ .../test_config_revalidation_window.py        | 175 ++++++++++++++++++
+ 4 files changed, 265 insertions(+), 9 deletions(-)
+ create mode 100644 tests/hermes_cli/test_config_revalidation_window.py
+
+diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
+index aa982738f8a..11b8a1005db 100644
+--- a/gateway/run_turn_runner.py
++++ b/gateway/run_turn_runner.py
+@@ -1320,8 +1320,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
+         from gateway.session_api_turn import api_policy_scope
+         from gateway.session_authorities import active_authority
+         from persistence.core.errors import AuthorityRefusal
++        from hermes_cli.config import config_revalidation_window
+         policy = policy_for_source(self._runner, self._ctx.source)
+         with ExitStack() as scope:
++            # One config signature check per file per second of the turn, not one per load (~80).
++            scope.enter_context(config_revalidation_window())
+             try:
+                 scope.enter_context(policy_scope(policy, authority=active_authority(self._runner)))
+             except AuthorityRefusal as exc:
+diff --git a/hermes_cli/config.py b/hermes_cli/config.py
+index 58148f63a31..28ddd32c609 100644
+--- a/hermes_cli/config.py
++++ b/hermes_cli/config.py
+@@ -9,6 +9,7 @@ from hermes_cli.stale_modules import drop_stale_root_modules
+ 
+ drop_stale_root_modules()
+ 
++import contextvars
+ import copy
+ import difflib
+ import json
+@@ -23,6 +24,7 @@ import subprocess
+ import sys
+ import tempfile
+ import threading
++import time
+ from contextlib import contextmanager, suppress
+ from pathlib import Path
+ from typing import Dict, Any, Literal, Optional, List, Tuple, Set
+@@ -50,7 +52,7 @@ from hermes_cli.config_credential_values import (
+     _check_non_ascii_credential, refuse_redacted_config_credentials, refuse_redacted_env_value)
+ from hermes_cli.config_backend import (
+     ConfigWriteError, config_cache_version, config_destination, config_exists, config_version,
+-    get_config_backend, probe_config_readable, read_config_doc, supports_file_tooling,
++    config_write_generation, get_config_backend, probe_config_readable, read_config_doc, supports_file_tooling,
+     write_config_document)
+ from hermes_cli.config_read_errors import (
+     _CONFIG_PARSE_FAILURES, _FIX_PERMS, _FIX_YAML, FailedConfigRead, _backups_dir_display,
+@@ -2105,7 +2107,11 @@ def _load_config_cache_hit(path_key: str, cache_sig: Any) -> Optional[dict[str,
+     ``None``. Signatures matching is not enough: a load before load_hermes_dotenv() would otherwise
+     pin unexpanded literals (e.g. auxiliary.<task>.api_key) for the process lifetime (#58514).
+     Shared by the lock-free fast path and the locked re-check of ``_load_config_impl``."""
+-    cached = _LOAD_CONFIG_CACHE.get(path_key)
++    return _load_config_entry_hit(path_key, _LOAD_CONFIG_CACHE.get(path_key), cache_sig)
++
++
++def _load_config_entry_hit(path_key: str, cached: Optional[tuple[Any, ...]], cache_sig: Any) -> Optional[dict[str, Any]]:
++    """:func:`_load_config_cache_hit` on an entry the caller already took from the cache."""
+     if cached is None or cache_sig is None:
+         return None
+     n = len(cache_sig)  # the backend's version tuple + the managed file's signature
+@@ -2126,6 +2132,51 @@ def _load_config_cache_hit(path_key: str, cache_sig: Any) -> Optional[dict[str,
+     return None
+ 
+ 
++# A revalidation window (see ``config_revalidation_window``): path -> (cache entry, signature
++# length, config write generation, monotonic deadline) for each config this window has checked.
++_CONFIG_WINDOW: contextvars.ContextVar[Optional[dict[str, tuple[Any, ...]]]] = contextvars.ContextVar(
++    "hermes_config_revalidation_window", default=None)
++# How long a window trusts a signature it checked. Short enough that an edit made by another process
++# (or a tool's subprocess) mid-turn still lands on the next model call of the same turn.
++_CONFIG_WINDOW_TRUST_S = 1.0
++
++
++@contextmanager
++def config_revalidation_window():
++    """Within the block, a cached ``load_config()`` / ``load_config_readonly()`` that this block
++    validated against the config files' signatures less than ``_CONFIG_WINDOW_TRUST_S`` ago is served
++    without checking them again.
++
++    Every cache hit otherwise stats ``config.yaml`` and the managed ``config.yaml``: a gateway turn
++    loads the config ~80 times, and under load each GIL-releasing stat costs far more CPU than its
++    syscall (~0.2 ms per check measured at 20 concurrent turns). The gateway opens one window per
++    turn. What stays exact: a write this process makes through the config writer (it bumps
++    ``config_write_generation``), a re-parse by anyone (it replaces the cache entry), a changed
++    ``${VAR}`` value (checked on every hit, as outside a window) and a failed read (never trusted).
++    What waits up to ``_CONFIG_WINDOW_TRUST_S``: an edit by another process. Contexts copied from
++    inside the block (worker threads started with ``copy_context()``) share the window. Re-entering
++    keeps the outer window."""
++    if _CONFIG_WINDOW.get() is not None:
++        yield
++        return
++    token = _CONFIG_WINDOW.set({})
++    try:
++        yield
++    finally:
++        _CONFIG_WINDOW.reset(token)
++
++
++def _windowed_config_hit(window: dict[str, tuple[Any, ...]], path_key: str,
++                         cached: tuple[Any, ...]) -> Optional[dict[str, Any]]:
++    """The cached config for ``path_key`` if this window checked ``cached``'s signature recently, no
++    config write happened since, and ``cached`` is still the published entry; else ``None``."""
++    seen = window.get(path_key)
++    if (seen is None or seen[0] is not cached or seen[2] != config_write_generation()
++            or time.monotonic() >= seen[3]):
++        return None
++    return _load_config_entry_hit(path_key, cached, cached[:seen[1]])
++
++
+ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
+     snapshot = _worker_config_snapshot()
+     if snapshot is not None:
+@@ -2138,9 +2189,16 @@ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
+     try:
+         config_path = get_config_path()
+         path_key = str(config_path)
+-        if path_key in _LOAD_CONFIG_CACHE:
+-            _, fast_sig = _load_config_cache_sig(config_path)
+-            hit = _load_config_cache_hit(path_key, fast_sig)
++        cached = _LOAD_CONFIG_CACHE.get(path_key)
++        if cached is not None:
++            window = _CONFIG_WINDOW.get()
++            hit = _windowed_config_hit(window, path_key, cached) if window is not None else None
++            if hit is None:
++                _, fast_sig = _load_config_cache_sig(config_path)
++                hit = _load_config_entry_hit(path_key, cached, fast_sig)
++                if hit is not None and window is not None and not isinstance(hit, FailedConfigRead):
++                    window[path_key] = (cached, len(fast_sig), config_write_generation(),
++                                        time.monotonic() + _CONFIG_WINDOW_TRUST_S)
+             if hit is not None:
+                 return _copy_config_tree(hit) if want_deepcopy else hit
+     except Exception:
+diff --git a/hermes_cli/config_backend.py b/hermes_cli/config_backend.py
+index 23a2620c239..eec585f4035 100644
+--- a/hermes_cli/config_backend.py
++++ b/hermes_cli/config_backend.py
+@@ -463,6 +463,26 @@ def read_config_doc_readonly_or_none(config_path: PathLike) -> Any:
+         raise
+ 
+ 
++# Bumped by every write this process makes through the module's write verbs. A reader that trusts
++# a config signature it checked moments ago (``hermes_cli.config.config_revalidation_window``) still
++# sees this process's own writes at once: the bump retires everything it trusted.
++_WRITE_GENERATION = 0
++
++
++def config_write_generation() -> int:
++    """How many config writes this process has made through this module (see ``_write_through``)."""
++    return _WRITE_GENERATION
++
++
++def _write_through(backend: ConfigBackend, home: Path, changes: Changes) -> None:
++    global _WRITE_GENERATION
++    try:
++        backend.write_changes(home, changes)
++    finally:
++        # Also on failure: a write that raised part-way may still have replaced the file.
++        _WRITE_GENERATION += 1
++
++
+ def config_version(config_path: PathLike) -> tuple[Any, ...]:
+     """Cache signature of a config file; raises ``FileNotFoundError`` / ``OSError`` like ``stat``."""
+     backend, home = _route(config_path)
+@@ -519,7 +539,7 @@ def config_exists(config_path: PathLike) -> bool:
+ def write_config_document(config_path: PathLike, document: dict, *, extra_content_on_create: Optional[str] = None) -> None:
+     """Replace a config file's document (comment-preserving merge for the file backend)."""
+     backend, home = _route(config_path)
+-    backend.write_changes(home, Changes(document=document, extra_content_on_create=extra_content_on_create))
++    _write_through(backend, home, Changes(document=document, extra_content_on_create=extra_content_on_create))
+ 
+ 
+ def config_destination(config_path: PathLike) -> str:
+@@ -542,8 +562,8 @@ def write_config_keys(config_path: PathLike, updates: Mapping[str, Any]) -> None
+     never lands half-applied. The file backend applies them key by key, as before."""
+     _refuse_redacted_sets(config_path, {k: v for k, v in updates.items() if v is not None})
+     backend, home = _route(config_path)
+-    backend.write_changes(home, Changes(set={k: v for k, v in updates.items() if v is not None},
+-                                        unset=tuple(k for k, v in updates.items() if v is None)))
++    _write_through(backend, home, Changes(set={k: v for k, v in updates.items() if v is not None},
++                                          unset=tuple(k for k, v in updates.items() if v is None)))
+ 
+ 
+ def _refuse_redacted_sets(config_path: PathLike, sets: Mapping[str, Any]) -> None:
+@@ -619,7 +639,7 @@ def write_changes(config_path: PathLike, changes: Changes) -> None:
+     writes it as YAML null."""
+     _refuse_redacted_sets(config_path, changes.set)
+     backend, home = _route(config_path)
+-    backend.write_changes(home, changes)
++    _write_through(backend, home, changes)
+ 
+ 
+ def deployment_env_names() -> frozenset:
+diff --git a/tests/hermes_cli/test_config_revalidation_window.py b/tests/hermes_cli/test_config_revalidation_window.py
+new file mode 100644
+index 00000000000..febd259f65a
+--- /dev/null
++++ b/tests/hermes_cli/test_config_revalidation_window.py
+@@ -0,0 +1,175 @@
++"""``config_revalidation_window``: inside a window a cached load_config() checks the config files'
++signatures once per ``_CONFIG_WINDOW_TRUST_S``, not once per load; this process's own config
++writes, a re-parse, a changed ${VAR} and the window's end still take effect at once."""
++import contextvars
++import os
++import threading
++from pathlib import Path
++
++import pytest
++
++from hermes_cli import config as config_mod
++from hermes_cli.config_backend import write_config_key
++
++
++@pytest.fixture
++def home(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    config_mod._LOAD_CONFIG_CACHE.clear()
++    config_mod._RAW_CONFIG_CACHE.clear()
++    cfg = tmp_path / "config.yaml"
++    cfg.write_text("model:\n  default: aaaa-route\n", encoding="utf-8")
++    settled = cfg.stat().st_mtime_ns - 10_000_000_000
++    os.utime(cfg, ns=(settled, settled))
++    yield tmp_path
++    config_mod._LOAD_CONFIG_CACHE.clear()
++    config_mod._RAW_CONFIG_CACHE.clear()
++
++
++@pytest.fixture
++def config_stats(home, monkeypatch):
++    cfg = home / "config.yaml"
++    stats = []
++    real_stat = Path.stat
++
++    def counting_stat(self, *args, **kwargs):
++        if self == cfg:
++            stats.append(self)
++        return real_stat(self, *args, **kwargs)
++
++    monkeypatch.setattr(Path, "stat", counting_stat)
++    return stats
++
++
++def _edit_out_of_band(cfg: Path, content: str) -> None:
++    """Another process's edit: a new inode, nothing this process's writer would see."""
++    other = cfg.with_name("other.yaml")
++    other.write_text(content, encoding="utf-8")
++    os.replace(other, cfg)
++
++
++def test_window_checks_the_signature_once_for_many_loads(home, config_stats):
++    config_mod.load_config_readonly()
++    config_stats.clear()
++    with config_mod.config_revalidation_window():
++        for _ in range(10):
++            assert config_mod.load_config_readonly()["model"]["default"] == "aaaa-route"
++            assert config_mod.load_config()["model"]["default"] == "aaaa-route"
++    assert len(config_stats) == 1
++    config_stats.clear()
++    config_mod.load_config_readonly()  # outside the window: a check per load again
++    config_mod.load_config_readonly()
++    assert len(config_stats) == 2
++
++
++def test_mutable_loads_stay_private_copies_inside_the_window(home):
++    with config_mod.config_revalidation_window():
++        first = config_mod.load_config()
++        first["model"]["default"] = "mutated"
++        assert config_mod.load_config()["model"]["default"] == "aaaa-route"
++        assert config_mod.load_config_readonly()["model"]["default"] == "aaaa-route"
++
++
++def test_own_write_is_seen_at_once(home):
++    with config_mod.config_revalidation_window():
++        assert config_mod.load_config_readonly()["model"]["default"] == "aaaa-route"
++        write_config_key(home / "config.yaml", "model.default", "bbbb-route")
++        assert config_mod.load_config_readonly()["model"]["default"] == "bbbb-route"
++        assert config_mod.load_config()["model"]["default"] == "bbbb-route"
++
++
++def test_save_config_is_seen_at_once(home):
++    with config_mod.config_revalidation_window():
++        cfg = config_mod.load_config()
++        cfg["model"]["default"] = "cccc-route"
++        config_mod.save_config(cfg)
++        assert config_mod.load_config_readonly()["model"]["default"] == "cccc-route"
++
++
++def test_out_of_band_edit_lands_once_the_trust_expires(home, monkeypatch):
++    clock = [1000.0]
++    monkeypatch.setattr(config_mod.time, "monotonic", lambda: clock[0])
++    config_mod.load_config_readonly()  # cached before the window opens
++    with config_mod.config_revalidation_window():
++        assert config_mod.load_config_readonly()["model"]["default"] == "aaaa-route"
++        _edit_out_of_band(home / "config.yaml", "model:\n  default: dddd-route\n")
++        assert config_mod.load_config_readonly()["model"]["default"] == "aaaa-route"  # trusted
++        clock[0] += config_mod._CONFIG_WINDOW_TRUST_S
++        assert config_mod.load_config_readonly()["model"]["default"] == "dddd-route"
++
++
++def test_out_of_band_edit_is_seen_after_the_window(home):
++    with config_mod.config_revalidation_window():
++        config_mod.load_config_readonly()
++        _edit_out_of_band(home / "config.yaml", "model:\n  default: eeee-route\n")
++    assert config_mod.load_config_readonly()["model"]["default"] == "eeee-route"
++
++
++def test_a_reparse_by_another_reader_retires_the_trusted_entry(home, monkeypatch):
++    clock = [1000.0]
++    monkeypatch.setattr(config_mod.time, "monotonic", lambda: clock[0])
++    config_mod.load_config_readonly()
++    with config_mod.config_revalidation_window():
++        config_mod.load_config_readonly()
++        _edit_out_of_band(home / "config.yaml", "model:\n  default: ffff-route\n")
++        # A reader outside the window re-parses: the window must not keep serving the older entry.
++        assert contextvars.Context().run(config_mod.load_config_readonly)["model"]["default"] == "ffff-route"
++        assert config_mod.load_config_readonly()["model"]["default"] == "ffff-route"
++
++
++def test_changed_env_reference_is_seen_inside_the_window(home, monkeypatch):
++    (home / "config.yaml").write_text("model:\n  default: ${WINDOW_TEST_MODEL}\n", encoding="utf-8")
++    monkeypatch.setenv("WINDOW_TEST_MODEL", "gggg-route")
++    with config_mod.config_revalidation_window():
++        assert config_mod.load_config_readonly()["model"]["default"] == "gggg-route"
++        monkeypatch.setenv("WINDOW_TEST_MODEL", "hhhh-route")
++        assert config_mod.load_config_readonly()["model"]["default"] == "hhhh-route"
++
++
++def test_window_is_per_config_path(tmp_path, monkeypatch):
++    """Profiles: each home's config is checked on its own; one profile's check never vouches for another's."""
++    config_mod._LOAD_CONFIG_CACHE.clear()
++    homes = {}
++    for name in ("alpha", "beta"):
++        h = tmp_path / name
++        h.mkdir()
++        (h / "config.yaml").write_text(f"model:\n  default: {name}-route\n", encoding="utf-8")
++        homes[name] = h
++    try:
++        with config_mod.config_revalidation_window():
++            for name, h in homes.items():
++                monkeypatch.setenv("HERMES_HOME", str(h))
++                assert config_mod.load_config_readonly()["model"]["default"] == f"{name}-route"
++            for name, h in homes.items():
++                monkeypatch.setenv("HERMES_HOME", str(h))
++                assert config_mod.load_config()["model"]["default"] == f"{name}-route"
++    finally:
++        config_mod._LOAD_CONFIG_CACHE.clear()
++
++
++def test_nested_window_keeps_the_outer_one(home, config_stats):
++    config_mod.load_config_readonly()
++    config_stats.clear()
++    with config_mod.config_revalidation_window():
++        config_mod.load_config_readonly()
++        with config_mod.config_revalidation_window():
++            config_mod.load_config_readonly()
++        config_mod.load_config_readonly()
++    assert len(config_stats) == 1
++    assert config_mod._CONFIG_WINDOW.get() is None
++
++
++def test_copied_context_shares_the_window_and_other_threads_do_not(home, config_stats):
++    config_mod.load_config_readonly()
++    config_stats.clear()
++    with config_mod.config_revalidation_window():
++        config_mod.load_config_readonly()
++        ctx = contextvars.copy_context()
++        t = threading.Thread(target=ctx.run, args=(config_mod.load_config_readonly,))
++        t.start()
++        t.join()
++        assert len(config_stats) == 1
++        t = threading.Thread(target=config_mod.load_config_readonly)  # no copied context: no window
++        t.start()
++        t.join()
++        assert len(config_stats) == 2
+-- 
+2.53.0
+

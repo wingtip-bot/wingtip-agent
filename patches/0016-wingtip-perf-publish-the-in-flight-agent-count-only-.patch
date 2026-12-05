@@ -1,7 +1,7 @@
 From 451bd2d610614206c034be50757dcb07cc0fff2f Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 22:31:21 -0300
-Subject: [PATCH 16/33] wingtip: perf: publish the in-flight agent count only
+Subject: [PATCH 16/38] wingtip: perf: publish the in-flight agent count only
  when it changes
 
 _persist_active_agents runs at every running-slot release and at the end

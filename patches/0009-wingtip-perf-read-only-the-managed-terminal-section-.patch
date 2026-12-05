@@ -1,7 +1,7 @@
 From cedd4ed2fa1cbac5beaf8900c0a6cd25e4d8f461 Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 22:07:22 -0300
-Subject: [PATCH 09/33] wingtip: perf: read only the managed terminal section
+Subject: [PATCH 09/38] wingtip: perf: read only the managed terminal section
  when building a terminal policy
 
 build_profile_terminal_scope (every profile scope bind) and
