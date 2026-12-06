@@ -31,6 +31,7 @@ reactivation or the image belong here.
 | `wingtip_lazy/` | Control code that parks and reactivates profiles |
 | `image/` | Dockerfile over the pinned upstream image |
 | `bench/` | Measurements |
+| `docs/` | Studies (in Portuguese), e.g. [`docs/loop-ideal.md`](docs/loop-ideal.md): what an ideal main loop for many profiles would look like |
 | `patches/` | Patches to Hermes Agent (none) |
 | `third_party/hermes-agent/LICENSE` | License of Hermes Agent |
 
