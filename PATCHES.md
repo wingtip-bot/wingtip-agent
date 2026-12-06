@@ -60,6 +60,8 @@ failure that does not also happen on unmodified a428f534).
 | 0024-0032 | persistence (row conversion, lineage, session reads), locale cache, hook spill config | Round 2: linear row-to-dict, narrower session reads (~9 to ~4 full reads per turn), en.yaml parsed once per process (85 ms per profile) | not yet |
 | 0033 | tools/registry.py | check_fn verdicts keyed by the profile's .env/config signature; TTL from HERMES_CHECK_FN_TTL_SECONDS (Wingtip: 600 s) | no: upstream rejects new HERMES_* settings variables; local only |
 | 0034-0038 | hermes_cli/config.py, config_backend.py, config_effective.py, gateway/run_turn_runner.py, model_tools.py, left_core_migration.py, persistence sessions + session_authority | Round 3: config signatures checked once a second within a turn (another process's edit seen up to 1 s later), tool-definitions memo capped per profile, .env fingerprint by stat, session runtime counters without the full row | not yet |
+| 0039 | plugins/platforms/telegram/adapter.py | TELEGRAM_WEBHOOK_PORT/_HOST read from the launch process under multiplex: every Telegram bot after the first failed to bind its webhook listener (needed by Wingtip's Telegram webhook) | not yet |
+| 0040 | gateway/config.py, config_env.py, session_local_recovery.py | Bundled platform manifests re-parsed on every profile serve (config env pass and receipt heal): 123 ms CPU per serve | not yet; main fixed the config half (#160281) |
 
 Measured together (30 profiles, 1.5 CPU, mock model 1.5 s, base and patched
 interleaved): saturation 1.9 to 3.2 turns/s (+70%); c20 p50 9.5 to 5.7 s; CPU
@@ -70,3 +72,6 @@ Round 2 (0017-0033), measured against round 1 alone (30 profiles, 1.5 CPU, 1.5 s
 c20 3.23 to 3.79 turns/s (+17%), CPU per turn -13 to -15%; with a new conversation per message +15 to +22%.
 
 Round 3 (0034-0038), against rounds 1-2 (30 profiles, 1.5 CPU, 1.5 s mock, interleaved): new conversation per message c20 3.83 to 4.23 turns/s (+10%), CPU per message -12 to -14%; reused conversations c20 +17%.
+
+Telegram (0039-0040), 20 Telegram profiles in webhook mode, 40 unload+load cycles, mock Bot API, interleaved
+A/B/A/B: 466 to 341 ms CPU per serve (-27%), 574 to 466 ms wall.

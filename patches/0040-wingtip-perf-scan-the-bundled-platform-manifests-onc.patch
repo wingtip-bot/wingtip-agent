@@ -1,0 +1,151 @@
+From 67c3d7b4bf1a7bc43f10ec022abf88b0a6f8fe47 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:23:55 -0300
+Subject: [PATCH 40/40] wingtip: perf: scan the bundled platform manifests once
+ per process on every profile serve
+
+Measured on a multiplexed engine (20 Telegram profiles, 40 unload+load cycles, CPU-weighted
+profile): Platform._scan_bundled_plugin_platforms() was 123 ms of CPU per profile serve, ~23% of
+the serve. It lists plugins/platforms/ and reads and YAML-parses every plugin.yaml, and two callers
+on the serve path ran it fresh each time: the env pass of load_gateway_config
+(config_env._bundled_env_fallbacks, 65 ms) and the handed-off receipt heal of the session store
+(session_local_recovery._messaging_lanes, 58 ms). Platform._missing_ already cached the same scan
+in module globals; only these callers bypassed it.
+
+Add Platform._bundled_plugin_platforms(), the scan cached once per process (the same helper
+upstream main added for the dashboard's status poll, #160281), use it in _missing_ and in both
+callers. The bundled plugins directory is fixed for the life of the process (an update restarts
+the gateway), and only directory names and manifest aliases are cached, nothing per profile.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gateway/config.py                             | 17 +++++--
+ gateway/config_env.py                         |  4 +-
+ gateway/session_local_recovery.py             |  2 +-
+ .../test_gateway_config_bundled_scan_reuse.py | 50 +++++++++++++++++++
+ 4 files changed, 66 insertions(+), 7 deletions(-)
+ create mode 100644 tests/gateway/test_gateway_config_bundled_scan_reuse.py
+
+diff --git a/gateway/config.py b/gateway/config.py
+index 5df62170fc..5c486e3b03 100644
+--- a/gateway/config.py
++++ b/gateway/config.py
+@@ -266,12 +266,10 @@ class Platform(Enum):
+         value = value.strip().lower()
+         if value in cls._value2member_map_:
+             return cls._value2member_map_[value]
+-        global _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases
+-        if _Platform__bundled_plugin_names is None:
+-            _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases = cls._scan_bundled_plugin_platforms()
+-        registered = value in _Platform__bundled_plugin_names
++        bundled_names, bundled_aliases = cls._bundled_plugin_platforms()
++        registered = value in bundled_names
+         if not registered:
+-            alias = _Platform__bundled_plugin_aliases.get(value)
++            alias = bundled_aliases.get(value)
+             if alias is not None:
+                 # A bundled platform whose plugin.yaml ``name:`` differs from its directory (e.g. dir
+                 # "a2a", name "a2a-platform") is configured under the manifest name — ``plugins
+@@ -283,6 +281,15 @@ class Platform(Enum):
+                 registered = platform_registry.is_registered(value)
+         return cls._add_pseudo_member(value) if registered else None
+ 
++    @classmethod
++    def _bundled_plugin_platforms(cls) -> tuple[set, dict]:
++        """:meth:`_scan_bundled_plugin_platforms`, scanned once per process (the bundled plugins are fixed
++        for the life of the process; the scan parses every ``plugins/platforms/*/plugin.yaml``)."""
++        global _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases
++        if _Platform__bundled_plugin_names is None or _Platform__bundled_plugin_aliases is None:
++            _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases = cls._scan_bundled_plugin_platforms()
++        return _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases
++
+     @classmethod
+     def _add_pseudo_member(cls, value: str) -> "Platform":
+         pseudo = object.__new__(cls)
+diff --git a/gateway/config_env.py b/gateway/config_env.py
+index fe564fc219..f1813c8dac 100644
+--- a/gateway/config_env.py
++++ b/gateway/config_env.py
+@@ -261,7 +261,9 @@ def _bundled_env_fallbacks(config: GatewayConfig, entries: list, *, only: Option
+     if only is not None:  # bundled_env_rows() answers for one name without scanning every manifest
+         names = {only.value} - have
+     else:
+-        names = (set(Platform._scan_bundled_plugin_platforms()[0]) | set(_BUNDLED_ENV_SIBLINGS)) - have
++        # The once-per-process scan: a fresh one parses every bundled manifest, on every config load
++        # (each profile serve under multiplex, each dashboard status poll).
++        names = (set(Platform._bundled_plugin_platforms()[0]) | set(_BUNDLED_ENV_SIBLINGS)) - have
+     if not names:
+         return []
+     wanted = activation_predicate(yaml_cfg={}, platform_names=config.platforms)
+diff --git a/gateway/session_local_recovery.py b/gateway/session_local_recovery.py
+index 13fd1d8bd2..a880617e49 100644
+--- a/gateway/session_local_recovery.py
++++ b/gateway/session_local_recovery.py
+@@ -464,7 +464,7 @@ def _messaging_lanes():
+     bundled (by directory and manifest name) and registered plugin platforms."""
+     from gateway.platform_registry import platform_registry
+     from gateway.session_route_recovery import _messaging_platform
+-    names, aliases = Platform._scan_bundled_plugin_platforms()
++    names, aliases = Platform._bundled_plugin_platforms()  # once per process, not per profile store open
+     labels = {platform.value for platform in Platform} | names | set(aliases) | platform_registry.registered_names()
+     return frozenset(label for label in labels if _messaging_platform(label) is not None)
+ 
+diff --git a/tests/gateway/test_gateway_config_bundled_scan_reuse.py b/tests/gateway/test_gateway_config_bundled_scan_reuse.py
+new file mode 100644
+index 0000000000..419b1b7c92
+--- /dev/null
++++ b/tests/gateway/test_gateway_config_bundled_scan_reuse.py
+@@ -0,0 +1,50 @@
++"""Config loads and session-store opens reuse the once-per-process bundled platform scan.
++
++Under ``gateway.multiplex_profiles`` every profile serve loads that profile's gateway config and opens
++its session store; each re-parsed every ``plugins/platforms/*/plugin.yaml`` (~120 ms per serve on a
++loaded engine, half of it in the env pass and half in the handed-off receipt heal).
++"""
++
++from __future__ import annotations
++
++import gateway.config as gc
++from gateway.config import Platform, load_gateway_config
++
++
++def _count_manifest_parses(monkeypatch) -> list:
++    parsed: list = []
++    original = gc._bundled_platform_manifest_name
++
++    def counting(plugin_dir):
++        parsed.append(plugin_dir)
++        return original(plugin_dir)
++
++    monkeypatch.setattr(gc, "_bundled_platform_manifest_name", counting)
++    return parsed
++
++
++def test_repeated_config_loads_parse_no_bundled_manifest(monkeypatch, tmp_path):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    load_gateway_config()  # the first load may scan once for the process
++    parsed = _count_manifest_parses(monkeypatch)
++    for _ in range(3):
++        load_gateway_config()
++    assert parsed == []
++
++
++def test_messaging_lanes_reuse_the_process_scan(monkeypatch):
++    from gateway.session_local_recovery import _messaging_lanes
++
++    first = _messaging_lanes()
++    parsed = _count_manifest_parses(monkeypatch)
++    assert _messaging_lanes() == first
++    assert parsed == []
++    assert Platform.TELEGRAM.value in first
++
++
++def test_cached_scan_matches_a_fresh_scan(monkeypatch):
++    monkeypatch.setattr(gc, "_Platform__bundled_plugin_names", None)
++    monkeypatch.setattr(gc, "_Platform__bundled_plugin_aliases", None)
++    cached = Platform._bundled_plugin_platforms()
++    assert cached == Platform._scan_bundled_plugin_platforms()
++    assert Platform._bundled_plugin_platforms() is not None and "telegram" in cached[0]
+-- 
+2.53.0
+

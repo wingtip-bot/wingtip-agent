@@ -1,0 +1,132 @@
+From a16d868cb676dad01111e9f3db05f98e43837471 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:48:30 -0300
+Subject: [PATCH 39/40] wingtip: fix: bind each profile's Telegram webhook
+ listener on its own port and host
+
+Under gateway.multiplex_profiles every profile's Telegram adapter runs in one process, and
+os.environ holds the launch profile's values. The webhook URL and secret were already read through
+the profile scope, but TELEGRAM_WEBHOOK_PORT went through env_int (os.environ) and
+TELEGRAM_WEBHOOK_HOST through os.getenv. So every secondary bot in webhook mode tried to bind the
+launch profile's port (8443 by default): the first one won, every other start_webhook failed with
+"address already in use" and its bot never came up. The profile-scope pattern list already listed
+TELEGRAM_WEBHOOK_HOST as open.
+
+Read both through extra_or_secret, like the adapter's other per-profile settings: the profile's own
+env first, then platforms.telegram.extra.webhook_port / webhook_host, then the defaults (8443, all
+interfaces). Single-profile installs read os.environ exactly as before. An unparseable or
+out-of-range port falls back to 8443, as env_int did for unparseable values.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/telegram/adapter.py         | 17 ++++++--
+ scripts/ci/profile_scope_patterns.json        |  2 +-
+ .../test_multiplex_endpoint_identity_scope.py | 39 +++++++++++++++++++
+ 3 files changed, 54 insertions(+), 4 deletions(-)
+
+diff --git a/plugins/platforms/telegram/adapter.py b/plugins/platforms/telegram/adapter.py
+index 8db5163dea..e3909b9483 100644
+--- a/plugins/platforms/telegram/adapter.py
++++ b/plugins/platforms/telegram/adapter.py
+@@ -29,6 +29,15 @@ from gateway.platforms._shared import (
+ )
+ 
+ 
++def _webhook_port(raw) -> int:
++    """``TELEGRAM_WEBHOOK_PORT`` / ``extra.webhook_port`` as a TCP port; unparseable or out of range → 8443."""
++    try:
++        port = int(str(raw).strip())
++    except (TypeError, ValueError):
++        return 8443
++    return port if 0 < port < 65536 else 8443
++
++
+ def _redact_telegram_error_text(error: object, proxy_url: str | None = None) -> str:
+     """Secret-redacted error text; only type + proxy host:port when the proxy URL holds a secret the text may echo."""
+     if proxy_url and isinstance(error, BaseException) and (shown := describe_proxy_error(error, proxy_url)):
+@@ -220,7 +229,7 @@ from plugins.platforms.telegram.telegram_group_observe import apply_group_observ
+ from plugins.platforms.telegram.telegram_picker_labels import model_button_labels
+ from plugins.platforms.telegram.telegram_topic_routing import TelegramTopicRoutingMixin
+ from plugins.platforms.telegram.telegram_vault_code import TelegramVaultCodeMixin
+-from utils import env_float, env_int
++from utils import env_float
+ 
+ # Max seconds a send/edit may sleep inline on a flood-control RetryAfter; longer penalties fail
+ # closed with ``flood_control:{wait}`` so the caller's retry machinery owns the wait.
+@@ -2859,9 +2868,11 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
+         """Start PTB's webhook server (Telegram pushes updates; lets cloud platforms auto-wake suspended
+         machines). SECURITY: TELEGRAM_WEBHOOK_SECRET is REQUIRED — without it the endpoint accepts forged
+         updates (GHSA-3vpc-7q5r-276h); refuse to start rather than run fail-open."""
+-        webhook_port = env_int("TELEGRAM_WEBHOOK_PORT", 8443)
++        # Profile-scoped like the URL and secret: under multiplex os.environ holds the DEFAULT profile's
++        # values, so every secondary bot bound the default's port and all but the first failed to start.
++        webhook_port = _webhook_port(_extra_or_secret(self.config.extra, "webhook_port", "TELEGRAM_WEBHOOK_PORT", 8443))
+         # Default "" → tornado listens on IPv4 + IPv6; "0.0.0.0" is unreachable on IPv6-only networks.
+-        webhook_host = (os.getenv("TELEGRAM_WEBHOOK_HOST", "").strip() or str((self.config.extra or {}).get("webhook_host") or "").strip())
++        webhook_host = str(_extra_or_secret(self.config.extra, "webhook_host", "TELEGRAM_WEBHOOK_HOST", "") or "").strip()
+         webhook_secret = (_get_scoped_secret("TELEGRAM_WEBHOOK_SECRET") or "").strip()
+         if not webhook_secret:
+             raise RuntimeError(
+diff --git a/scripts/ci/profile_scope_patterns.json b/scripts/ci/profile_scope_patterns.json
+index 67eb82ec1d..624c48bd72 100644
+--- a/scripts/ci/profile_scope_patterns.json
++++ b/scripts/ci/profile_scope_patterns.json
+@@ -47,7 +47,7 @@
+       "class": "C5",
+       "pattern_regex": "os\\.getenv\\(\\s*[\"'](DISCORD|TELEGRAM|SLACK|MATRIX|WHATSAPP|FEISHU|SIGNAL|TEAMS|LINE|WECOM|YUANBAO|HINDSIGHT|BRV|A2A|WEIXIN)_|os\\.environ\\.get\\(\\s*[\"'](DISCORD|TELEGRAM|SLACK|MATRIX|WHATSAPP|FEISHU|SIGNAL|TEAMS|LINE|WECOM|YUANBAO|HINDSIGHT|BRV|A2A|WEIXIN)_",
+       "scope_hint": "plugins/platforms/*, plugins/memory/*, gateway/run_config_loaders.py, gateway/platforms/*. Replace with gateway.platforms._shared.extra_or_secret(extra, key, ENV, default) or get_scoped_secret.",
+-      "why": "Raw env is the launch profile's. A secondary that omits a key must get the adapter default, not the launch profile's value (Matrix notices/session_scope, Discord everyone-mentions, Slack ignored channels all inherited). MindDragon probe still lists TELEGRAM_WEBHOOK_HOST and run_config_loaders.py:64,93 as open."
++      "why": "Raw env is the launch profile's. A secondary that omits a key must get the adapter default, not the launch profile's value (Matrix notices/session_scope, Discord everyone-mentions, Slack ignored channels all inherited). MindDragon probe still lists run_config_loaders.py:64,93 as open."
+     },
+     {
+       "id": "P08",
+diff --git a/tests/gateway/test_multiplex_endpoint_identity_scope.py b/tests/gateway/test_multiplex_endpoint_identity_scope.py
+index 80f91dea66..e0559c0353 100644
+--- a/tests/gateway/test_multiplex_endpoint_identity_scope.py
++++ b/tests/gateway/test_multiplex_endpoint_identity_scope.py
+@@ -156,3 +156,42 @@ async def test_telegram_connect_registers_scoped_webhook_url(secondary_scope, mo
+     assert await adapter.connect() is True
+     assert seen["url"] == SECONDARY["TELEGRAM_WEBHOOK_URL"]
+     assert os.environ["TELEGRAM_WEBHOOK_URL"] == DEFAULT_ENV["TELEGRAM_WEBHOOK_URL"]  # env untouched; scope won
++
++
++@pytest.mark.asyncio
++async def test_telegram_webhook_listener_binds_the_scoped_port_and_host(secondary_scope, monkeypatch):
++    """Two bots in one multiplex process each need their own listener: the port and host must come
++    from the owning profile, not the launch profile's os.environ (every secondary bound 8443 and failed)."""
++    from plugins.platforms.telegram import adapter as tg
++
++    monkeypatch.setenv("TELEGRAM_WEBHOOK_PORT", "8443")
++    monkeypatch.setenv("TELEGRAM_WEBHOOK_HOST", "127.0.0.1")
++    token = ss.set_secret_scope({**SECONDARY, "TELEGRAM_WEBHOOK_SECRET": "bot2-secret",
++                                 "TELEGRAM_WEBHOOK_PORT": "20007", "TELEGRAM_WEBHOOK_HOST": "0.0.0.0"})
++    try:
++        adapter = tg.TelegramAdapter(PlatformConfig(enabled=True, token="bot2-token"))
++        adapter._app = MagicMock()
++        adapter._app.updater.start_webhook = AsyncMock()
++        await adapter._start_webhook_mode(SECONDARY["TELEGRAM_WEBHOOK_URL"], is_reconnect=True)
++    finally:
++        ss.reset_secret_scope(token)
++    kw = adapter._app.updater.start_webhook.await_args.kwargs
++    assert (kw["port"], kw["listen"], kw["secret_token"], kw["url_path"]) == (20007, "0.0.0.0", "bot2-secret", "/tg")
++
++
++@pytest.mark.parametrize("raw, port", [("20007", 20007), (" 9000 ", 9000), ("", 8443), ("x", 8443),
++                                       (None, 8443), ("70000", 8443), ("0", 8443), (8443, 8443)])
++def test_telegram_webhook_port_parsing(raw, port):
++    from plugins.platforms.telegram.adapter import _webhook_port
++    assert _webhook_port(raw) == port
++
++
++def test_telegram_webhook_port_falls_back_to_yaml_then_default(monkeypatch):
++    """Single profile: env first, then platforms.telegram.extra.webhook_port, then 8443."""
++    from plugins.platforms.telegram import adapter as tg
++
++    monkeypatch.delenv("TELEGRAM_WEBHOOK_PORT", raising=False)
++    adapter = tg.TelegramAdapter(PlatformConfig(enabled=True, token="t", extra={"webhook_port": 9100}))
++    assert tg._webhook_port(tg._extra_or_secret(adapter.config.extra, "webhook_port", "TELEGRAM_WEBHOOK_PORT", 8443)) == 9100
++    monkeypatch.setenv("TELEGRAM_WEBHOOK_PORT", "9200")
++    assert tg._webhook_port(tg._extra_or_secret(adapter.config.extra, "webhook_port", "TELEGRAM_WEBHOOK_PORT", 8443)) == 9200
+-- 
+2.53.0
+
