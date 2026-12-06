@@ -1,7 +1,7 @@
 From fd919ce27a9e9ec562dd717f8db1e7c786461b16 Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 13:14:35 -0300
-Subject: [PATCH 27/38] wingtip: perf: parse a bundled locale file once per
+Subject: [PATCH 27/57] wingtip: perf: parse a bundled locale file once per
  process, not once per profile
 
 i18n keeps one merged catalog per (home, language), and building one
@@ -30,7 +30,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 45 insertions(+), 2 deletions(-)
 
 diff --git a/agent/i18n.py b/agent/i18n.py
-index 24282916546..d05fe00effb 100644
+index 2428291654..d05fe00eff 100644
 --- a/agent/i18n.py
 +++ b/agent/i18n.py
 @@ -152,8 +152,17 @@ def _normalize_lang(value: Any, home: str | None = None) -> str:
@@ -62,7 +62,7 @@ index 24282916546..d05fe00effb 100644
          _catalog_cache.clear()
          _supported_cache.clear()
 diff --git a/tests/agent/test_i18n_layers.py b/tests/agent/test_i18n_layers.py
-index 6aa61737e94..7b1e406bbb9 100644
+index 6aa61737e9..7b1e406bbb 100644
 --- a/tests/agent/test_i18n_layers.py
 +++ b/tests/agent/test_i18n_layers.py
 @@ -114,6 +114,39 @@ def test_overlay_is_profile_scoped_across_two_homes(tmp_path, monkeypatch, clean

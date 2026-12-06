@@ -1,0 +1,172 @@
+From 4fb9ec0db0928bcd1fa4722b9baa38e2d4c5b4e6 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 09:19:00 -0300
+Subject: [PATCH 53/57] wingtip: perf: reuse Telegram's DoH fallback-IP
+ discovery across cold connects
+
+Each Telegram connect without configured fallback IPs resolved api.telegram.org over
+DNS-over-HTTPS (Google and Cloudflare, two TLS handshakes plus a getaddrinfo thread) before
+its first Bot API call. The answer is about Telegram's API host, not the bot, yet a profile
+multiplexer re-serving parked bots paid it on every load, ahead of getMe.
+
+Measured (connect + housekeeping of one webhook bot, re-connected in one process, 1.5 CPU, on
+top of the previous commit): 54 -> 28 ms CPU per load, connect 0.20 -> 0.12 s.
+
+A successful discovery is now kept for 30 minutes and used by cold connects of any bot in the
+process. A reconnect (is_reconnect: the watcher recovering from a failure) always asks DoH
+again, as before, and refreshes the cache; a failed or timed-out discovery is never cached
+(the seed fallback is used for that connect only, as before). Configured fallback IPs and
+HERMES_TELEGRAM_DISABLE_FALLBACK_IPS keep their precedence.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/telegram/adapter.py         | 12 ++++--
+ .../platforms/telegram/telegram_bot_state.py  | 24 ++++++++++++
+ .../telegram/test_telegram_bot_state.py       | 37 +++++++++++++++++++
+ 3 files changed, 70 insertions(+), 3 deletions(-)
+
+diff --git a/plugins/platforms/telegram/adapter.py b/plugins/platforms/telegram/adapter.py
+index e55067f352..a4acab91a8 100644
+--- a/plugins/platforms/telegram/adapter.py
++++ b/plugins/platforms/telegram/adapter.py
+@@ -2760,13 +2760,18 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
+                 continue
+             current[:] = prior[:first_core] + added + prior[first_core:]
+ 
+-    async def _build_ptb_requests(self) -> tuple:
++    async def _build_ptb_requests(self, *, rediscover: bool = False) -> tuple:
+         """Build the (general, getUpdates) HTTPXRequest pair: fallback-IP transport, explicit proxy, or
+-        direct DNS; the getUpdates request is instrumented for polling-progress tracking."""
++        direct DNS; the getUpdates request is instrumented for polling-progress tracking.
++
++        DoH-discovered fallback IPs are reused process-wide for a while (every bot talks to the same
++        API host); ``rediscover`` (a reconnect after a failure) always asks DoH again."""
+         disable_fallback = os.getenv("HERMES_TELEGRAM_DISABLE_FALLBACK_IPS", "").strip().lower() in {"1", "true", "yes", "on"}
+         fallback_ips = [] if disable_fallback else self._fallback_ips()
+         default_verify = platform_ssl_context()
+         verify = telegram_verify(self.config.extra, default_verify)
++        if not fallback_ips and not disable_fallback and not rediscover:
++            fallback_ips = bot_state.cached_fallback_ips() or []
+         if not fallback_ips and not disable_fallback:
+             discovery_timeout = self._env_float_clamped("HERMES_TELEGRAM_FALLBACK_DISCOVERY_TIMEOUT", 5.0, min_value=0.0)
+             logger.warning("[%s] Discovering Telegram API fallback IPs via DNS-over-HTTPS…", self.name)
+@@ -2781,6 +2786,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
+                     self.name, discovery_timeout, _redact_telegram_error_text(exc, env_proxy_for_redaction()))
+                 fallback_ips = list(SEED_FALLBACK_IPS)
+             else:
++                bot_state.remember_fallback_ips(fallback_ips)
+                 logger.info("[%s] Auto-discovered Telegram fallback IPs: %s", self.name, ", ".join(fallback_ips))
+         proxy_url = self._ptb_proxy_url = resolve_proxy_url(
+             "TELEGRAM_PROXY", target_hosts=proxy_target_hosts(self.config.extra.get("base_url"), fallback_ips),
+@@ -2968,7 +2974,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
+             if self.config.extra.get("local_mode"):
+                 builder = builder.local_mode(True)
+                 logger.info("[%s] Using Telegram local_mode (read files from disk)", self.name)
+-            request, get_updates_request = await self._build_ptb_requests()
++            request, get_updates_request = await self._build_ptb_requests(rediscover=is_reconnect)
+             builder = builder.request(request).get_updates_request(get_updates_request)
+             # PTB's default processor awaits each update inline, so one slow turn deafens every chat.
+             # Concurrent across chats, FIFO within a chat; the builder keeps this instance, so the
+diff --git a/plugins/platforms/telegram/telegram_bot_state.py b/plugins/platforms/telegram/telegram_bot_state.py
+index 9f5c5b2c4e..b0f1c6cdc0 100644
+--- a/plugins/platforms/telegram/telegram_bot_state.py
++++ b/plugins/platforms/telegram/telegram_bot_state.py
+@@ -13,6 +13,9 @@ fingerprint matches and the entry is younger than ``STATE_TTL_SECONDS``: past th
+ again, which bounds how long a change made outside this process (BotFather, another host using the
+ token) can go unnoticed. Entries are written only after Telegram accepted the call, and anything that
+ removes the state (``deleteWebhook``, polling) forgets the entry first.
++
++The DNS-over-HTTPS discovery of fallback API addresses is cached here too: it is about Telegram's API
++host, not the bot, and cost two TLS handshakes (~20 ms CPU, ~0.1 s) before every connect's getMe.
+ """
+ 
+ from __future__ import annotations
+@@ -25,11 +28,14 @@ from typing import Any, Iterable, Optional
+ 
+ # How long a pushed state is trusted before the next connect pushes it again.
+ STATE_TTL_SECONDS = 3600.0
++# How long discovered fallback IPs are reused by cold connects (reconnects always rediscover).
++FALLBACK_IPS_TTL_SECONDS = 1800.0
+ 
+ WEBHOOK = "webhook"
+ 
+ _lock = threading.Lock()
+ _pushed: dict[tuple[str, str], tuple[str, float]] = {}
++_fallback_ips: Optional[tuple[list[str], float]] = None
+ 
+ 
+ def _bot_key(token: Optional[str]) -> str:
+@@ -77,7 +83,25 @@ def webhook_fingerprint(*, url: str, secret_token: Optional[str], allowed_update
+                        max_connections, ip_address, cert_digest)
+ 
+ 
++def cached_fallback_ips() -> Optional[list[str]]:
++    """Fallback IPs discovered within ``FALLBACK_IPS_TTL_SECONDS``, or None."""
++    with _lock:
++        entry = _fallback_ips
++    if entry is None or time.monotonic() - entry[1] >= FALLBACK_IPS_TTL_SECONDS:
++        return None
++    return list(entry[0])
++
++
++def remember_fallback_ips(ips: list[str]) -> None:
++    global _fallback_ips
++    if ips:
++        with _lock:
++            _fallback_ips = (list(ips), time.monotonic())
++
++
+ def reset() -> None:
+     """Forget everything (tests)."""
++    global _fallback_ips
+     with _lock:
+         _pushed.clear()
++        _fallback_ips = None
+diff --git a/tests/plugins/platforms/telegram/test_telegram_bot_state.py b/tests/plugins/platforms/telegram/test_telegram_bot_state.py
+index 176e1bbd10..e69740dc1d 100644
+--- a/tests/plugins/platforms/telegram/test_telegram_bot_state.py
++++ b/tests/plugins/platforms/telegram/test_telegram_bot_state.py
+@@ -168,3 +168,40 @@ async def test_forum_chat_menu_survives_a_reconnect():
+     assert first._bot.set_my_commands.await_count == 1
+     assert second._bot.set_my_commands.await_count == 0
+     assert -100 in second._forum_command_registered
++
++
++@pytest.mark.asyncio
++async def test_fallback_ip_discovery_is_shared_by_cold_connects_and_redone_on_reconnect(monkeypatch):
++    from plugins.platforms.telegram import adapter as tg
++
++    monkeypatch.delenv("HERMES_TELEGRAM_DISABLE_FALLBACK_IPS", raising=False)
++    monkeypatch.delenv("TELEGRAM_FALLBACK_IPS", raising=False)
++    answers = [["149.154.167.220"], RuntimeError("doh down"), ["149.154.167.221"]]
++    calls = []
++
++    async def discover(*_a, **_k):
++        calls.append(1)
++        answer = answers.pop(0)
++        if isinstance(answer, Exception):
++            raise answer
++        return answer
++
++    monkeypatch.setattr(tg, "discover_fallback_ips", discover)
++    monkeypatch.setattr(tg, "HTTPXRequest", lambda **kw: SimpleNamespace(**kw))
++
++    async def build(token, **kw):
++        adapter = TelegramAdapter(PlatformConfig(enabled=True, token=token))
++        monkeypatch.setattr(adapter, "_instrument_polling_request", lambda r: r)
++        await adapter._build_ptb_requests(**kw)
++        return adapter
++
++    await build("1:a")
++    await build("2:b")  # another bot, cold connect: reuses the discovery
++    assert len(calls) == 1
++    await build("1:a", rediscover=True)  # a reconnect asks again; its failure is not cached...
++    assert len(calls) == 2
++    await build("2:b")  # ...so the earlier answer still serves cold connects
++    assert len(calls) == 2
++    monkeypatch.setattr(bot_state, "FALLBACK_IPS_TTL_SECONDS", 0.0)
++    await build("2:b")
++    assert len(calls) == 3
+-- 
+2.53.0
+

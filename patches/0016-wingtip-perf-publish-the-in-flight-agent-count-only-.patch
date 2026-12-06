@@ -1,7 +1,7 @@
 From 451bd2d610614206c034be50757dcb07cc0fff2f Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 22:31:21 -0300
-Subject: [PATCH 16/38] wingtip: perf: publish the in-flight agent count only
+Subject: [PATCH 16/57] wingtip: perf: publish the in-flight agent count only
  when it changes
 
 _persist_active_agents runs at every running-slot release and at the end
@@ -29,7 +29,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 61 insertions(+), 4 deletions(-)
 
 diff --git a/gateway/run_agent_cache.py b/gateway/run_agent_cache.py
-index 5ba9de017b6..1f40b2654e7 100644
+index 5ba9de017b..1f40b2654e 100644
 --- a/gateway/run_agent_cache.py
 +++ b/gateway/run_agent_cache.py
 @@ -298,10 +298,13 @@ class GatewayAgentCacheMixin:
@@ -51,7 +51,7 @@ index 5ba9de017b6..1f40b2654e7 100644
  
      def _release_running_agent_state(
 diff --git a/gateway/status.py b/gateway/status.py
-index 76263933d91..ce9788a15b5 100644
+index 76263933d9..ce9788a15b 100644
 --- a/gateway/status.py
 +++ b/gateway/status.py
 @@ -1204,6 +1204,16 @@ def publish_runtime_status(**fields: Any) -> int:
@@ -72,7 +72,7 @@ index 76263933d91..ce9788a15b5 100644
      """Read ``gateway_state.json``; ``path`` lets callers inspect another profile's file."""
      return _read_json_file(path or _get_runtime_status_path())
 diff --git a/tests/gateway/test_status.py b/tests/gateway/test_status.py
-index 7ac147a2d71..f7ddf60bdc8 100644
+index 7ac147a2d7..f7ddf60bdc 100644
 --- a/tests/gateway/test_status.py
 +++ b/tests/gateway/test_status.py
 @@ -1472,6 +1472,50 @@ class TestActiveAgentsTurnBoundaryWrite:

@@ -1,0 +1,164 @@
+From d1ff7015cea2c29147f2aefd1d297600e45a3e9a Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 09:18:26 -0300
+Subject: [PATCH 46/57] wingtip: perf: read the delegation ledgers' idle passes
+ through the profile's open store
+
+Two gateway loops read every served profile's delegation ledgers whether or not anything
+is pending: the orphaned-completion sweep (every 30 s: recover_abandoned_delegations ->
+_ledger_reader -> list_inflight_subagents) and the subagent auto-resume tick (every 15 s:
+_owes_any -> has_owed_subagents). Each pass opened an owned read-only reader per profile,
+which builds a fresh StoreHolder and SQLite connection (open, PRAGMAs, header and
+generation probes) for one SELECT and tears it down again (StoreHolder.__init__ and
+__del__ in the profile). At 30 profiles that was ~11 ms of CPU per turn at c20, and it is
+an idle cost that grows linearly with loaded profiles.
+
+open_persistence_reader takes share_open=True: when this process already has the
+profile's shared store open (the gateway's served profiles always do), the reader borrows
+that handle's reference atomically and reads through it, without a second connection;
+otherwise (CLI, a profile nothing holds open, a database-file target, a custom patience or
+drift check) it is the owned read-only reader as before, so a read still never assembles,
+creates or opens a writer on a store nobody holds. The handle is the profile's own
+(keyed by its home), so nothing crosses profiles. The two idle readers above pass it.
+
+Test: a sharing reader reads through the open store and releases its reference; without
+an open store it is the owned reader and never assembles the shared backend, and another
+profile's open store is not borrowed. The delegation, auto-resume, orphan-sweep and
+ledger contract suites pass (156 files).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ persistence_assembly.py                       | 26 ++++++++++++--
+ .../persistence_sqlite/core/test_assembly.py  | 35 +++++++++++++++++++
+ tools/async_delegation.py                     |  6 ++--
+ tools/delegate_tool_auto_resume.py            |  2 +-
+ 4 files changed, 64 insertions(+), 5 deletions(-)
+
+diff --git a/persistence_assembly.py b/persistence_assembly.py
+index 8747bc5e9e..15b27bafd4 100644
+--- a/persistence_assembly.py
++++ b/persistence_assembly.py
+@@ -224,9 +224,22 @@ def open_persistence(scope: ProfileScope, *, eager: bool = False) -> Persistence
+     return persistence
+ 
+ 
++def _borrow_shared(scope: ProfileScope) -> Optional[Persistence]:
++    """A handle on ``scope``'s process-shared store when this process already assembled it (some handle on it is
++    open), its reference taken atomically; None otherwise, so nothing is assembled or opened here."""
++    key = scope.hermes_home_key
++    with _cache_lock:
++        entry = _shared.get(key)
++        if entry is None or entry[0] is None or entry[1] <= 0:
++            return None
++        entry[1] += 1
++    return Persistence(scope, read_only=False, bind=lambda: _bind_shared(scope, entry),
++                       release=lambda: _release_shared(key, entry))
++
++
+ @contextmanager
+ def open_persistence_reader(target: str | Path, *, patience_s: Optional[float] = None,
+-                            check_drift: bool = False) -> Iterator[Persistence]:
++                            check_drift: bool = False, share_open: bool = False) -> Iterator[Persistence]:
+     """An owned, read-only handle over one target, closed on exit or by its ``close``.
+ 
+     ``target`` is a profile name, a Hermes home directory, or a database file (a ``state.db`` path or any existing
+@@ -237,12 +250,21 @@ def open_persistence_reader(target: str | Path, *, patience_s: Optional[float] =
+     With ``check_drift`` the handle's connection, when it opens (``ready()`` or the first repository read; fetching a
+     repository such as ``reader.sessions`` opens nothing), also runs ``StoreAdmin.schema_drift_reason``'s probe and
+     raises ``DeclarativeDrift`` with that reason, so a browse needs no second connection for it. Such a handle also
+-    reports every open failure to its caller only and leaves the process's last session-store init error alone."""
++    reports every open failure to its caller only and leaves the process's last session-store init error alone.
++    With ``share_open`` (a periodic read of a profile, not of a database file) the reads go through this process's
++    shared handle on the profile's store when one is already open, instead of opening a second connection and
++    holder for each read pass; the caller must only read through it. Otherwise it is the owned reader above."""
+     path = target if isinstance(target, Path) and (target.name == "state.db" or target.is_file()) else None
+     if isinstance(target, Path):
+         scope = profile_scope(home=path.parent if path is not None else target)
+     else:
+         scope = profile_scope(target)
++    if share_open and path is None and patience_s is None and not check_drift:
++        shared = _borrow_shared(scope)
++        if shared is not None:
++            with shared as handle:
++                yield handle
++            return
+     store = path.expanduser().resolve(strict=False) if path is not None else _state_db(scope)
+     backends: list[Any] = []
+ 
+diff --git a/tests/persistence_sqlite/core/test_assembly.py b/tests/persistence_sqlite/core/test_assembly.py
+index fabfccfe8f..843668485a 100644
+--- a/tests/persistence_sqlite/core/test_assembly.py
++++ b/tests/persistence_sqlite/core/test_assembly.py
+@@ -282,3 +282,38 @@ def test_a_lent_handle_never_opens_its_store_again():
+             # The sweep closed the store under the lent handle; the retry answers False on it, as on a closed store.
+             assert stores[0].search.retry_deferred_search_recovery() is False
+             assert _registry.stats()["live_generations"] == 0
++
++
++def test_a_sharing_reader_reads_through_the_open_shared_store():
++    """``share_open``: a periodic reader of a profile the process already holds open borrows that handle (no second
++    connection); the borrowed reference is released on exit and the shared handle stays usable."""
++    scope = persistence_assembly.profile_scope(home=profile_home("alpha"))
++    owner = persistence_assembly.open_persistence(scope)
++    owner.state_meta.set("k", "v")
++    holder = raw_holder(owner)
++    with persistence_assembly.open_persistence_reader(scope.profile_dir, share_open=True) as reader:
++        assert reader.state_meta.get("k") == "v"
++        assert raw_holder(reader) is holder
++        assert persistence_assembly._shared[scope.hermes_home_key][1] == 2
++    assert persistence_assembly._shared[scope.hermes_home_key][1] == 1
++    assert _registry.stats()["live_generations"] == 1
++    owner.state_meta.set("k", "w")
++    owner.close()
++    assert persistence_assembly._shared == {}
++
++
++def test_a_sharing_reader_without_an_open_store_is_an_owned_reader():
++    """No shared handle open: the owned read-only reader, which never assembles the shared backend or opens a
++    writer; another profile's open store is never borrowed."""
++    alpha = persistence_assembly.profile_scope(home=profile_home("alpha"))
++    beta = persistence_assembly.profile_scope(home=profile_home("beta"))
++    with persistence_assembly.open_persistence(beta) as other:
++        other.state_meta.set("k", "beta")
++        with persistence_assembly.open_persistence(alpha) as seed:
++            seed.state_meta.set("k", "alpha")
++        assert alpha.hermes_home_key not in persistence_assembly._shared
++        with persistence_assembly.open_persistence_reader(alpha.profile_dir, share_open=True) as reader:
++            assert reader.read_only
++            assert reader.state_meta.get("k") == "alpha"
++        assert alpha.hermes_home_key not in persistence_assembly._shared
++        assert _registry.stats()["live_generations"] == 1
+diff --git a/tools/async_delegation.py b/tools/async_delegation.py
+index 59de1a1e10..63d84a0063 100644
+--- a/tools/async_delegation.py
++++ b/tools/async_delegation.py
+@@ -136,9 +136,11 @@ def _ledger():
+ 
+ 
+ def _ledger_reader():
+-    """A read-only handle on the ledger's store, which opens no store writer; the caller closes it."""
++    """A read-only handle on the ledger's store, which opens no store writer; the caller closes it. A store this
++    process already holds open (a served gateway profile) is read through that handle, not a new connection per
++    pass of the orphan sweep."""
+     from persistence_assembly import open_persistence_reader
+-    return open_persistence_reader(_scope().profile_dir)
++    return open_persistence_reader(_scope().profile_dir, share_open=True)
+ 
+ 
+ def _capture_routing_origin() -> dict[str, Any]:
+diff --git a/tools/delegate_tool_auto_resume.py b/tools/delegate_tool_auto_resume.py
+index be6ae6388f..af0dc45248 100644
+--- a/tools/delegate_tool_auto_resume.py
++++ b/tools/delegate_tool_auto_resume.py
+@@ -197,7 +197,7 @@ def _owes_any() -> bool:
+     if not store_exists(scope):
+         return False
+     try:
+-        with open_persistence_reader(scope.profile_dir) as store:
++        with open_persistence_reader(scope.profile_dir, share_open=True) as store:
+             return store.coordination.has_owed_subagents()
+     except PersistenceError:  # unreadable here: the settle pass's writer decides (and logs)
+         return True
+-- 
+2.53.0
+

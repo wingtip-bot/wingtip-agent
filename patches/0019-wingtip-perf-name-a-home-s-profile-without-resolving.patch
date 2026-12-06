@@ -1,7 +1,7 @@
 From 43593552b133af97e0b83d158d7e4b5a18e23f58 Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 12:42:51 -0300
-Subject: [PATCH 19/38] wingtip: perf: name a home's profile without resolving
+Subject: [PATCH 19/57] wingtip: perf: name a home's profile without resolving
  paths that already answer
 
 hermes_constants.profile_name_for_home built (path, path.resolve()) up
@@ -32,7 +32,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 65 insertions(+), 4 deletions(-)
 
 diff --git a/hermes_constants.py b/hermes_constants.py
-index b32159b1ecf..1888cecacf5 100644
+index b32159b1ec..1888cecacf 100644
 --- a/hermes_constants.py
 +++ b/hermes_constants.py
 @@ -5,12 +5,13 @@ Import-safe, stdlib-only — importable from anywhere without circular-import ri
@@ -95,7 +95,7 @@ index b32159b1ecf..1888cecacf5 100644
              named = named_profile_home(candidate)
              if named is not None:
 diff --git a/tests/test_hermes_constants.py b/tests/test_hermes_constants.py
-index 4656af18212..ab7f7868ea8 100644
+index 4656af1821..ab7f7868ea 100644
 --- a/tests/test_hermes_constants.py
 +++ b/tests/test_hermes_constants.py
 @@ -667,3 +667,46 @@ def test_is_launch_only_env_key_folds_case(name):

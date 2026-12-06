@@ -1,0 +1,406 @@
+From 1058cb29e4b264c734dbf7ad32b721826e684313 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 09:43:50 -0300
+Subject: [PATCH 54/57] wingtip: perf: long-poll the WhatsApp bridge instead of
+ asking once a second
+
+The WhatsApp adapter asked its bridge for new messages with GET /messages every second, per
+linked number, for as long as the number was connected. Measured against a real bridge
+(Node 26, Baileys 7, 1 CPU): ~0.26 ms of Python CPU per poll on the gateway event loop, so
+~53 ms per minute per idle number (0.09 cores for 100 numbers on the GIL-bound loop), plus the
+bridge's own handling, and every inbound message waited up to a second for the next tick.
+
+The bridge now accepts GET /messages?wait=<s> (capped at 30 s): with anything queued it
+answers at once as before, otherwise it holds the request until an event is queued (inbound
+message, poll vote, delivery status) or the wait expires, then answers with the drained queue
+([] on expiry). A client that goes away is dropped from the hold without draining into it, so
+nothing is lost. Without ``wait`` the old instant answer is unchanged. The adapter asks with
+wait=25 and an HTTP timeout above it, and keeps the old one-second pause only after an instant
+empty answer or a non-200: a bridge that predates ``wait`` (adopted across an upgrade; the
+scriptHash check normally restarts it anyway) is never spun on. Measured idle: 120 -> 5
+requests per two minutes, Python 53 -> 2.6 ms CPU per minute per number; an inbound message
+is handed over as soon as the bridge queues it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/whatsapp/adapter.py         | 19 ++++-
+ scripts/whatsapp-bridge/bridge.js             | 14 ++-
+ scripts/whatsapp-bridge/bridge_helpers.js     | 46 ++++++++++
+ .../whatsapp-bridge/message_poller.test.mjs   | 85 +++++++++++++++++++
+ .../test_whatsapp_delivery_status_log.py      |  4 +-
+ tests/gateway/test_whatsapp_long_poll.py      | 85 +++++++++++++++++++
+ 6 files changed, 244 insertions(+), 9 deletions(-)
+ create mode 100644 scripts/whatsapp-bridge/message_poller.test.mjs
+ create mode 100644 tests/gateway/test_whatsapp_long_poll.py
+
+diff --git a/plugins/platforms/whatsapp/adapter.py b/plugins/platforms/whatsapp/adapter.py
+index d9e738ca6e..340551addb 100644
+--- a/plugins/platforms/whatsapp/adapter.py
++++ b/plugins/platforms/whatsapp/adapter.py
+@@ -610,6 +610,10 @@ _BRIDGE_CONSUMED_ENV = _BRIDGE_PASSTHROUGH_ENV + (
+     "HERMES_IMAGE_CACHE_DIR", "HERMES_AUDIO_CACHE_DIR", "HERMES_DOCUMENT_CACHE_DIR",
+ )
+ _BRIDGE_FINGERPRINT_FILE = "bridge.env-fingerprint"
++# GET /messages long-poll hold (bridge caps it at 30 s); an empty answer faster than the idle bound came from
++# a bridge that ignores ``wait``.
++_POLL_WAIT_SECONDS = 25
++_POLL_IDLE_ANSWER_SECONDS = 1.0
+ _TEXT_INJECT_EXTS = {".txt", ".md", ".csv", ".json", ".xml", ".yaml", ".yml", ".log", ".py", ".js", ".ts", ".html", ".css"}
+ _MAX_TEXT_INJECT_BYTES = 100 * 1024  # matches Telegram/Discord/Slack
+ _NATIVE_MEDIA_TYPES = {"location": MessageType.LOCATION, "live_location": MessageType.LOCATION, "sticker": MessageType.STICKER}
+@@ -1321,13 +1325,21 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
+         return bool(bridge_exit)
+ 
+     async def _poll_messages(self) -> None:
++        """Long-poll the bridge: ``GET /messages?wait=N`` answers as soon as anything is queued, or with
++        ``[]`` after N s. A bridge that predates ``wait`` answers at once, so an instant empty answer (or a
++        non-200) keeps the old one-second pause and such a bridge is never spun on."""
++        loop = asyncio.get_running_loop()
+         while self._running:
+             if not self._http_session or await self._report_bridge_exit():
+                 break
++            pause = True
+             try:
+-                async with self._bridge_req("get", "messages", 30) as resp:
++                started = loop.time()
++                async with self._bridge_req("get", f"messages?wait={_POLL_WAIT_SECONDS}", _POLL_WAIT_SECONDS + 30) as resp:
+                     if resp.status == 200:
+-                        for msg_data in await resp.json():
++                        batch = await resp.json()
++                        pause = not batch and loop.time() - started < _POLL_IDLE_ANSWER_SECONDS
++                        for msg_data in batch:
+                             if msg_data.get("event") == "delivery_status":
+                                 self._log_delivery_status(msg_data)
+                                 continue
+@@ -1345,7 +1357,8 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
+                     break
+                 print(f"[{self.name}] Poll error: {e}")
+                 await asyncio.sleep(5)
+-            await asyncio.sleep(1)  # Poll interval
++            if pause:
++                await asyncio.sleep(1)  # an old bridge without long-poll (or an error answer): the old interval
+ 
+     async def _process_inbound(self, msg_data: dict[str, Any]) -> None:
+         event = await self._build_message_event(msg_data)
+diff --git a/scripts/whatsapp-bridge/bridge.js b/scripts/whatsapp-bridge/bridge.js
+index 4d69092ad8..e16045bc11 100644
+--- a/scripts/whatsapp-bridge/bridge.js
++++ b/scripts/whatsapp-bridge/bridge.js
+@@ -6,7 +6,7 @@
+  * and exposes HTTP endpoints for the Python gateway adapter.
+  *
+  * Endpoints (matches gateway/platforms/whatsapp.py expectations):
+- *   GET  /messages       - Long-poll for new incoming messages
++ *   GET  /messages       - New incoming messages; ?wait=<s> holds until one arrives (max 30 s)
+  *   POST /send           - Send a message { chatId, message, replyTo?, mentions? }
+  *   POST /edit           - Edit a sent message { chatId, messageId, message }
+  *   POST /send-media     - Send media natively { chatId, filePath, mediaType?, caption?, fileName?, mentions? }
+@@ -45,6 +45,7 @@ import {
+   buildLocationPayload,
+   buildTextSendPayload,
+   createBoundedMessageStore,
++  createMessagePoller,
+   createQuotedMediaCache,
+   deliveryStatusEvent,
+   extractBridgeEvent,
+@@ -395,6 +396,7 @@ function enqueuePollUpdateEvent({ key, update, selectedOptions, aggregation }) {
+   if (messageQueue.length > MAX_QUEUE_SIZE) {
+     messageQueue.shift();
+   }
++  messagePoller.notify();
+ }
+ 
+ function rememberSentId(id) {
+@@ -404,6 +406,9 @@ function rememberSentId(id) {
+ // Receipts get their own bound: one reply to a large group brings a receipt per member, and in the
+ // shared queue that burst evicted inbound messages still waiting for the next poll.
+ const deliveryQueue = [];
++// GET /messages?wait=<s> parks here until something is queued (see createMessagePoller).
++const messagePoller = createMessagePoller(
++  () => messageQueue.splice(0, messageQueue.length).concat(deliveryQueue.splice(0, deliveryQueue.length)));
+ 
+ function enqueueDeliveryStatus(args) {
+   const event = deliveryStatusEvent({ ...args, isOwnSend: id => recentlySentIds.has(id) });
+@@ -412,6 +417,7 @@ function enqueueDeliveryStatus(args) {
+   if (deliveryQueue.length > MAX_QUEUE_SIZE) {
+     deliveryQueue.shift();
+   }
++  messagePoller.notify();
+ }
+ 
+ let sock = null;
+@@ -870,6 +876,7 @@ async function startSocket() {
+       if (messageQueue.length > MAX_QUEUE_SIZE) {
+         messageQueue.shift();
+       }
++      messagePoller.notify();
+     }
+   });
+ }
+@@ -926,10 +933,9 @@ app.get('/auth-proof', (req, res) => {
+ app.use(createBridgeAuthMiddleware(BRIDGE_TOKEN));
+ app.use(express.json());
+ 
+-// Poll for new messages (long-poll style)
++// Poll for new messages; ?wait=<s> long-polls (an adapter that omits it gets the old instant answer)
+ app.get('/messages', (req, res) => {
+-  const msgs = messageQueue.splice(0, messageQueue.length).concat(deliveryQueue.splice(0, deliveryQueue.length));
+-  res.json(msgs);
++  messagePoller.serve(req.query.wait, msgs => res.json(msgs), gone => res.on('close', gone));
+ });
+ 
+ // Send a message
+diff --git a/scripts/whatsapp-bridge/bridge_helpers.js b/scripts/whatsapp-bridge/bridge_helpers.js
+index 9703d08c75..ed6dfb27ca 100644
+--- a/scripts/whatsapp-bridge/bridge_helpers.js
++++ b/scripts/whatsapp-bridge/bridge_helpers.js
+@@ -851,3 +851,49 @@ export function installConsoleStamps(target = console) {
+ export function writeJsonLine(payload, stream = process.stdout) {
+   stream.write(`${JSON.stringify(payload)}\n`);
+ }
++
++/** Longest hold a ``GET /messages?wait=<s>`` may ask for (the adapter's HTTP timeout sits above it). */
++export const MAX_POLL_WAIT_SECONDS = 30;
++
++/**
++ * Long-poll for the adapter's ``GET /messages``. ``drain()`` empties the bridge's queues into one array.
++ * ``serve(waitSeconds, respond, onClose)`` answers at once when anything is queued or no wait was asked
++ * (the old protocol: an adapter that never sends ``wait`` sees no change); otherwise it holds the
++ * request until ``notify()`` (an event was queued) or the wait expires, then answers with whatever
++ * ``drain()`` returns ([] on expiry). ``onClose(cb)`` registers the client-gone hook, which drops the
++ * hold so nothing is drained into a dead response. Without this, the adapter asked once a second per
++ * linked number and every inbound message waited for the next tick (up to 1 s).
++ */
++export function createMessagePoller(drain, { setTimeoutFn = setTimeout, clearTimeoutFn = clearTimeout } = {}) {
++  const waiters = new Set();
++
++  function serve(waitSeconds, respond, onClose = () => {}) {
++    const wait = Math.min(Math.max(Number(waitSeconds) || 0, 0), MAX_POLL_WAIT_SECONDS);
++    const ready = drain();
++    if (ready.length || wait <= 0) {
++      respond(ready);
++      return;
++    }
++    const waiter = {
++      timer: null,
++      finish() {
++        if (!waiters.delete(waiter)) return;
++        clearTimeoutFn(waiter.timer);
++        respond(drain());
++      },
++    };
++    waiter.timer = setTimeoutFn(() => waiter.finish(), wait * 1000);
++    waiters.add(waiter);
++    onClose(() => {
++      if (waiters.delete(waiter)) clearTimeoutFn(waiter.timer);
++    });
++  }
++
++  /** An event was queued: answer the oldest held request (the others keep waiting). */
++  function notify() {
++    const first = waiters.values().next().value;
++    if (first) first.finish();
++  }
++
++  return { serve, notify, get pending() { return waiters.size; } };
++}
+diff --git a/scripts/whatsapp-bridge/message_poller.test.mjs b/scripts/whatsapp-bridge/message_poller.test.mjs
+new file mode 100644
+index 0000000000..3d256a1d26
+--- /dev/null
++++ b/scripts/whatsapp-bridge/message_poller.test.mjs
+@@ -0,0 +1,85 @@
++/**
++ * GET /messages long-poll: held until an event is queued or the wait expires; no wait = old instant answer.
++ */
++
++import test from 'node:test';
++import assert from 'node:assert/strict';
++
++import { MAX_POLL_WAIT_SECONDS, createMessagePoller } from './bridge_helpers.js';
++
++function harness() {
++  const queue = [];
++  const timers = [];
++  const poller = createMessagePoller(() => queue.splice(0, queue.length), {
++    setTimeoutFn: (fn, ms) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
++    clearTimeoutFn: t => { if (t) t.cleared = true; },
++  });
++  return { queue, timers, poller };
++}
++
++test('no wait answers at once, empty or not (old adapters)', () => {
++  const { queue, poller } = harness();
++  const answers = [];
++  poller.serve(undefined, m => answers.push(m));
++  queue.push('a');
++  poller.serve('0', m => answers.push(m));
++  assert.deepEqual(answers, [[], ['a']]);
++  assert.equal(poller.pending, 0);
++});
++
++test('a queued event answers at once even with a wait', () => {
++  const { queue, poller } = harness();
++  queue.push('a');
++  const answers = [];
++  poller.serve('25', m => answers.push(m));
++  assert.deepEqual(answers, [['a']]);
++});
++
++test('an empty queue holds until notify, then drains', () => {
++  const { queue, timers, poller } = harness();
++  const answers = [];
++  poller.serve('25', m => answers.push(m));
++  assert.deepEqual(answers, []);
++  assert.equal(timers[0].ms, 25000);
++  queue.push('a', 'b');
++  poller.notify();
++  assert.deepEqual(answers, [['a', 'b']]);
++  assert.equal(timers[0].cleared, true);
++  poller.notify();  // nothing held: no double answer
++  assert.equal(answers.length, 1);
++});
++
++test('the wait expires with an empty answer and is capped', () => {
++  const { timers, poller } = harness();
++  const answers = [];
++  poller.serve('9999', m => answers.push(m));
++  assert.equal(timers[0].ms, MAX_POLL_WAIT_SECONDS * 1000);
++  timers[0].fn();
++  assert.deepEqual(answers, [[]]);
++  assert.equal(poller.pending, 0);
++});
++
++test('a closed client is dropped without draining the queue into it', () => {
++  const { queue, timers, poller } = harness();
++  let gone;
++  const answers = [];
++  poller.serve('25', m => answers.push(m), cb => { gone = cb; });
++  gone();
++  assert.equal(timers[0].cleared, true);
++  queue.push('a');
++  poller.notify();
++  assert.deepEqual(answers, []);
++  assert.deepEqual(queue, ['a']);  // kept for the next poll
++});
++
++test('notify answers one held request at a time', () => {
++  const { queue, poller } = harness();
++  const first = [], second = [];
++  poller.serve('25', m => first.push(m));
++  poller.serve('25', m => second.push(m));
++  queue.push('a');
++  poller.notify();
++  assert.deepEqual(first, [['a']]);
++  assert.deepEqual(second, []);
++  assert.equal(poller.pending, 1);
++});
+diff --git a/tests/gateway/test_whatsapp_delivery_status_log.py b/tests/gateway/test_whatsapp_delivery_status_log.py
+index 45e1834477..acb32cabc7 100644
+--- a/tests/gateway/test_whatsapp_delivery_status_log.py
++++ b/tests/gateway/test_whatsapp_delivery_status_log.py
+@@ -45,8 +45,8 @@ async def test_delivery_status_is_logged_to_gateway_log_and_never_dispatched(cap
+     ]
+ 
+     def _bridge_req(method, path, timeout, **kwargs):
+-        assert (method, path) == ("get", "messages")
+-        adapter._running = False  # one poll, then the loop exits after its 1s interval
++        assert method == "get" and path.split("?")[0] == "messages"
++        adapter._running = False  # one poll, then the loop exits
+         return _Resp(batch)
+ 
+     adapter._http_session = object()
+diff --git a/tests/gateway/test_whatsapp_long_poll.py b/tests/gateway/test_whatsapp_long_poll.py
+new file mode 100644
+index 0000000000..b4e81cd213
+--- /dev/null
++++ b/tests/gateway/test_whatsapp_long_poll.py
+@@ -0,0 +1,85 @@
++"""The WhatsApp adapter long-polls the bridge (GET /messages?wait=N) instead of asking once a second.
++
++A held poll answers the moment the bridge queues an event, so an inbound message no longer waits for the
++next tick, and an idle number costs one request per wait instead of one per second. A bridge that predates
++``wait`` answers at once: an instant empty answer (or an error status) keeps the old one-second pause.
++"""
++
++import asyncio
++from unittest.mock import AsyncMock
++
++import pytest
++
++from gateway.config import PlatformConfig
++
++
++class _Resp:
++    def __init__(self, payload, status=200):
++        self.status, self._payload = status, payload
++
++    async def json(self):
++        return self._payload
++
++    async def __aenter__(self):
++        return self
++
++    async def __aexit__(self, *exc):
++        return False
++
++
++async def _poll_once(monkeypatch, payload, *, status=200, held_s=0.0):
++    """Run one poll iteration; return (request, sleeps the loop took after it)."""
++    from plugins.platforms.whatsapp import adapter as wa
++
++    adapter = wa.WhatsAppAdapter(PlatformConfig(enabled=True, extra={}))
++    requests, sleeps = [], []
++    real_sleep = asyncio.sleep
++
++    async def fake_sleep(delay, *a, **k):
++        sleeps.append(delay)
++        await real_sleep(0)
++
++    monkeypatch.setattr(wa.asyncio, "sleep", fake_sleep)
++    clock = [0.0]
++    loop = asyncio.get_running_loop()
++    monkeypatch.setattr(loop, "time", lambda: clock[0])
++
++    def _bridge_req(method, path, timeout, **kwargs):
++        requests.append((method, path, timeout))
++        adapter._running = False
++        clock[0] += held_s
++        return _Resp(payload, status)
++
++    adapter._http_session = object()
++    adapter._bridge_req = _bridge_req
++    adapter._running = True
++    adapter._check_managed_bridge_exit = AsyncMock(return_value=None)
++    adapter._build_message_event = AsyncMock(return_value=None)
++    await asyncio.wait_for(adapter._poll_messages(), timeout=10)
++    return requests, sleeps
++
++
++@pytest.mark.asyncio
++async def test_poll_asks_the_bridge_to_hold_with_a_timeout_above_the_hold(monkeypatch):
++    from plugins.platforms.whatsapp import adapter as wa
++
++    requests, _ = await _poll_once(monkeypatch, [], held_s=wa._POLL_WAIT_SECONDS)
++    (method, path, timeout), = requests
++    assert method == "get" and path == f"messages?wait={wa._POLL_WAIT_SECONDS}"
++    assert timeout > wa._POLL_WAIT_SECONDS
++
++
++@pytest.mark.asyncio
++async def test_held_poll_that_expired_or_delivered_polls_again_without_pausing(monkeypatch):
++    _, sleeps = await _poll_once(monkeypatch, [], held_s=25.0)
++    assert 1 not in sleeps
++    _, sleeps = await _poll_once(monkeypatch, [{"event": "delivery_status", "messageId": "x", "status": "read"}])
++    assert 1 not in sleeps
++
++
++@pytest.mark.asyncio
++async def test_old_bridge_instant_empty_answer_or_error_keeps_the_one_second_pause(monkeypatch):
++    _, sleeps = await _poll_once(monkeypatch, [], held_s=0.0)
++    assert sleeps == [1]
++    _, sleeps = await _poll_once(monkeypatch, {"error": "Unauthorized"}, status=401, held_s=0.0)
++    assert sleeps == [1]
+-- 
+2.53.0
+

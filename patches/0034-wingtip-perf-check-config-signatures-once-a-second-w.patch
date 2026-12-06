@@ -1,7 +1,7 @@
 From 4f218c0d7328c502058c28976988fa92e3c3353f Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 16:38:56 -0300
-Subject: [PATCH 34/38] wingtip: perf: check config signatures once a second
+Subject: [PATCH 34/57] wingtip: perf: check config signatures once a second
  within a gateway turn
 
 A gateway turn calls load_config()/load_config_readonly() about 80 times.
@@ -41,7 +41,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 tests/hermes_cli/test_config_revalidation_window.py
 
 diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
-index aa982738f8a..11b8a1005db 100644
+index aa982738f8..11b8a1005d 100644
 --- a/gateway/run_turn_runner.py
 +++ b/gateway/run_turn_runner.py
 @@ -1320,8 +1320,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
@@ -57,7 +57,7 @@ index aa982738f8a..11b8a1005db 100644
                  scope.enter_context(policy_scope(policy, authority=active_authority(self._runner)))
              except AuthorityRefusal as exc:
 diff --git a/hermes_cli/config.py b/hermes_cli/config.py
-index 58148f63a31..28ddd32c609 100644
+index 58148f63a3..28ddd32c60 100644
 --- a/hermes_cli/config.py
 +++ b/hermes_cli/config.py
 @@ -9,6 +9,7 @@ from hermes_cli.stale_modules import drop_stale_root_modules
@@ -171,7 +171,7 @@ index 58148f63a31..28ddd32c609 100644
                  return _copy_config_tree(hit) if want_deepcopy else hit
      except Exception:
 diff --git a/hermes_cli/config_backend.py b/hermes_cli/config_backend.py
-index 23a2620c239..eec585f4035 100644
+index 23a2620c23..eec585f403 100644
 --- a/hermes_cli/config_backend.py
 +++ b/hermes_cli/config_backend.py
 @@ -463,6 +463,26 @@ def read_config_doc_readonly_or_none(config_path: PathLike) -> Any:
@@ -232,7 +232,7 @@ index 23a2620c239..eec585f4035 100644
  def deployment_env_names() -> frozenset:
 diff --git a/tests/hermes_cli/test_config_revalidation_window.py b/tests/hermes_cli/test_config_revalidation_window.py
 new file mode 100644
-index 00000000000..febd259f65a
+index 0000000000..febd259f65
 --- /dev/null
 +++ b/tests/hermes_cli/test_config_revalidation_window.py
 @@ -0,0 +1,175 @@

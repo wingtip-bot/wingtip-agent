@@ -1,7 +1,7 @@
-From a16d868cb676dad01111e9f3db05f98e43837471 Mon Sep 17 00:00:00 2001
+From 2a45ba5ffea8c85665b8238e0e04ccd0e4664818 Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 21:48:30 -0300
-Subject: [PATCH 39/40] wingtip: fix: bind each profile's Telegram webhook
+Subject: [PATCH 39/57] wingtip: fix: bind each profile's Telegram webhook
  listener on its own port and host
 
 Under gateway.multiplex_profiles every profile's Telegram adapter runs in one process, and
@@ -18,6 +18,7 @@ interfaces). Single-profile installs read os.environ exactly as before. An unpar
 out-of-range port falls back to 8443, as env_int did for unparseable values.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit a16d868cb676dad01111e9f3db05f98e43837471)
 ---
  plugins/platforms/telegram/adapter.py         | 17 ++++++--
  scripts/ci/profile_scope_patterns.json        |  2 +-

@@ -1,0 +1,161 @@
+From 2147a731d9bd102e9fc49136d7402658c2438791 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 09:46:17 -0300
+Subject: [PATCH 49/57] wingtip: perf: list the in-tree plugin catalog once and
+ build only the platform entries a serve checks
+
+Every profile's first serve on a gateway runs the left-core platform recovery
+(catalog_platforms.recover_in), which loads the in-tree plugin catalog to find platform
+plugins the profile has credentials for. The parsed YAML is already cached per process,
+but each load still globbed the directory into ~2,700 Path objects, sorted them with
+PurePath comparisons, stat-ed each one through Path.stat and built a
+PluginCatalogEntry for every file, to then keep the ~100 platform entries: ~260 ms of CPU
+of a parked profile's ~1.1 s first serve (profiled, 30 served + 10 parked profiles).
+
+load_catalog now reads the directory once with os.scandir, sorts plain file names (the
+same order sorted() gave the Paths of one directory), stats string paths with os.stat,
+and takes an optional category filter applied to the cached mapping before an entry is
+built. The recovery asks for category="platform" (it filtered on it anyway; the default
+entries it also matches against are compared by name with those platform entries only).
+Per-file change detection (stat signature) and the fresh-entries-per-call rule are
+unchanged; hidden files are skipped as glob skipped them. 122 -> 19 ms per call on the
+shipped catalog, in the image.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ hermes_cli/catalog_platforms.py         | 13 +++++----
+ hermes_cli/plugin_catalog.py            | 38 ++++++++++++++++++-------
+ tests/hermes_cli/test_plugin_catalog.py | 15 ++++++++++
+ 3 files changed, 50 insertions(+), 16 deletions(-)
+
+diff --git a/hermes_cli/catalog_platforms.py b/hermes_cli/catalog_platforms.py
+index e7d0659751..c3c9960fb3 100644
+--- a/hermes_cli/catalog_platforms.py
++++ b/hermes_cli/catalog_platforms.py
+@@ -56,13 +56,16 @@ def _served_env(home: Path) -> set[str]:
+ 
+ 
+ def _catalog_entries(*, allow_network: bool) -> list:
+-    """Live catalog when unattended network fetches are allowed; otherwise the fresh on-disk cache
+-    or in-tree catalog with zero network I/O."""
++    """The platform entries of the live catalog when unattended network fetches are allowed; otherwise
++    of the fresh on-disk cache or in-tree catalog with zero network I/O."""
+     from hermes_cli.plugin_catalog import load_catalog, load_catalog_cached, load_catalog_live
+     if allow_network:
+-        return load_catalog_live()
+-    cached = load_catalog_cached()
+-    return cached if cached is not None else load_catalog()
++        catalog = load_catalog_live()
++    else:
++        catalog = load_catalog_cached()
++        if catalog is None:
++            return load_catalog(category="platform")
++    return [entry for entry in catalog if entry.category == "platform"]
+ 
+ 
+ def pending_entries(home: Path, *, _catalog: list | None = None) -> list:
+diff --git a/hermes_cli/plugin_catalog.py b/hermes_cli/plugin_catalog.py
+index 459d8bdbb7..abf192daae 100644
+--- a/hermes_cli/plugin_catalog.py
++++ b/hermes_cli/plugin_catalog.py
+@@ -18,6 +18,7 @@ from __future__ import annotations
+ 
+ import dataclasses
+ import json
++import os
+ import logging
+ import re
+ import time
+@@ -231,20 +232,34 @@ def _removed_from_list(raw_list: Any) -> list[RemovedEntry]:
+ 
+ # ── In-tree catalog ──────────────────────────────────────────────────────────
+ 
+-def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]:
++def load_catalog(catalog_dir: Optional[Path] = None, *, category: Optional[str] = None) -> list[PluginCatalogEntry]:
+     """Every valid ``*.yaml`` entry in the catalog dir (``removed.yaml`` excluded), sorted by file name.
+-    Malformed entries are skipped with a warning — never raises."""
++    Malformed entries are skipped with a warning — never raises. ``category``: only the entries of that
++    category (a caller that filters on it anyway skips building the thousands of others)."""
+     root = catalog_dir or get_catalog_dir()
+     if not root.is_dir():
+         return []
+     entries = []
+     previous = _parsed_catalog_files.get(str(root), {})
+     parsed: dict[str, tuple[tuple[int, int], Any]] = {}
+-    for path in sorted(root.glob("*.yaml")):
+-        if path.name == "removed.yaml":
++    # One directory read and plain string paths: a Path per file, a glob and Path sorting were most of
++    # the time a profile's first serve spent here, on a catalog of thousands of files.
++    try:
++        with os.scandir(root) as listing:
++            names = sorted(e.name for e in listing if e.name.endswith(".yaml") and not e.name.startswith("."))
++    except OSError:
++        return []
++    base = os.path.join(str(root), "")
++    for name in names:
++        if name == "removed.yaml":
+             continue
++        path = base + name
+         data = _read_catalog_file(path, previous, parsed)
+-        entry = entry_from_mapping(data, str(path)) if data is not None else None
++        if data is None:
++            continue
++        if category is not None and isinstance(data, dict) and str(data.get("category") or "desktop") != category:
++            continue
++        entry = entry_from_mapping(data, path)
+         if entry is not None:
+             entries.append(entry)
+     _parsed_catalog_files[str(root)] = parsed
+@@ -258,19 +273,20 @@ def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]
+ _parsed_catalog_files: dict[str, dict[str, tuple[tuple[int, int], Any]]] = {}
+ 
+ 
+-def _read_catalog_file(path: Path, previous: dict, parsed: dict) -> Any:
++def _read_catalog_file(path: str, previous: dict, parsed: dict) -> Any:
++    name = os.path.basename(path)
+     try:
+-        st = path.stat()
++        st = os.stat(path)
+     except OSError:
+-        return _read_yaml(path)
++        return _read_yaml(Path(path))
+     signature = (st.st_mtime_ns, st.st_size)
+-    cached = previous.get(path.name)
++    cached = previous.get(name)
+     if cached is not None and cached[0] == signature:
+         data = cached[1]
+     else:
+-        data = _read_yaml(path)
++        data = _read_yaml(Path(path))
+     if data is not None:  # a malformed file is read (and warned about) again next time
+-        parsed[path.name] = (signature, data)
++        parsed[name] = (signature, data)
+     return data
+ 
+ 
+diff --git a/tests/hermes_cli/test_plugin_catalog.py b/tests/hermes_cli/test_plugin_catalog.py
+index 54cd67324e..49cc5e5b15 100644
+--- a/tests/hermes_cli/test_plugin_catalog.py
++++ b/tests/hermes_cli/test_plugin_catalog.py
+@@ -551,3 +551,18 @@ def test_malformed_catalog_file_is_read_again_and_still_skipped(tmp_path, monkey
+     monkeypatch.setattr(pc, "_read_yaml", lambda path: reads.append(path.name) or real_read(path))
+     assert pc.load_catalog(tmp_path) == [] and pc.load_catalog(tmp_path) == []
+     assert reads == ["bad.yaml", "bad.yaml"]
++
++
++def test_catalog_category_filter_matches_filtering_the_full_catalog(tmp_path):
++    """``load_catalog(category=...)`` (a profile's first-serve platform recovery) returns exactly the full
++    catalog's entries of that category, in file-name order; hidden and non-yaml files are not entries."""
++    (tmp_path / "b.yaml").write_text(yaml.safe_dump(_entry("beta", category="platform")))
++    (tmp_path / "a.yaml").write_text(yaml.safe_dump(_entry("alpha")))
++    (tmp_path / "c.yaml").write_text(yaml.safe_dump(_entry("gamma", category="platform")))
++    (tmp_path / ".hidden.yaml").write_text(yaml.safe_dump(_entry("hidden", category="platform")))
++    (tmp_path / "notes.txt").write_text("not an entry")
++    full = pc.load_catalog(tmp_path)
++    assert [e.name for e in full] == ["alpha", "beta", "gamma"]
++    platform = pc.load_catalog(tmp_path, category="platform")
++    assert platform == [e for e in full if e.category == "platform"]
++    assert [e.name for e in platform] == ["beta", "gamma"]
+-- 
+2.53.0
+

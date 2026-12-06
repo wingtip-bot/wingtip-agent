@@ -1,7 +1,7 @@
 From 2a71791841e6d9173a7057b8cdcd8ebc424265f7 Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 16:28:48 -0300
-Subject: [PATCH 33/38] wingtip: perf: key check_fn verdicts by the profile's
+Subject: [PATCH 33/57] wingtip: perf: key check_fn verdicts by the profile's
  .env/config signature; TTL from the environment
 
 Measured: with 30+ profiles served by one gateway, each profile's next turn usually lands after its
@@ -23,7 +23,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/tests/tools/test_check_fn_scope_signature.py b/tests/tools/test_check_fn_scope_signature.py
 new file mode 100644
-index 00000000000..5c73c9d15ec
+index 0000000000..5c73c9d15e
 --- /dev/null
 +++ b/tests/tools/test_check_fn_scope_signature.py
 @@ -0,0 +1,33 @@
@@ -61,7 +61,7 @@ index 00000000000..5c73c9d15ec
 +    monkeypatch.delenv("HERMES_CHECK_FN_TTL_SECONDS")
 +    assert registry._ttl_from_env() == 30.0
 diff --git a/tools/registry.py b/tools/registry.py
-index 525cad5a0fb..d5f6c0256bc 100644
+index 525cad5a0f..d5f6c0256b 100644
 --- a/tools/registry.py
 +++ b/tools/registry.py
 @@ -17,6 +17,7 @@ import time

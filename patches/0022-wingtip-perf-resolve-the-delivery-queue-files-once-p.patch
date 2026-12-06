@@ -1,7 +1,7 @@
 From 3cb5ca9c45580fd2fe790c3c452db2ee991e2ffa Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 12:47:02 -0300
-Subject: [PATCH 22/38] wingtip: perf: resolve the delivery-queue files once
+Subject: [PATCH 22/57] wingtip: perf: resolve the delivery-queue files once
  per housekeeping tick
 
 DeliveryQueueWatch polls every served profile's cron/deliveries.db (and
@@ -27,7 +27,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 45 insertions(+), 14 deletions(-)
 
 diff --git a/gateway/run_delivery_queue_watch.py b/gateway/run_delivery_queue_watch.py
-index f32be1b6118..7e00e3a2c77 100644
+index f32be1b611..7e00e3a2c7 100644
 --- a/gateway/run_delivery_queue_watch.py
 +++ b/gateway/run_delivery_queue_watch.py
 @@ -31,26 +31,30 @@ class DeliveryQueueWatch:
@@ -76,7 +76,7 @@ index f32be1b6118..7e00e3a2c77 100644
  
      def changed(self) -> bool:
 diff --git a/tests/gateway/test_cron_delivery_housekeeping.py b/tests/gateway/test_cron_delivery_housekeeping.py
-index 407d31ced40..3e22ee31975 100644
+index 407d31ced4..3e22ee3197 100644
 --- a/tests/gateway/test_cron_delivery_housekeeping.py
 +++ b/tests/gateway/test_cron_delivery_housekeeping.py
 @@ -292,3 +292,30 @@ def test_the_watch_settles_after_the_drain_wrote_its_outcome(tmp_path, monkeypat

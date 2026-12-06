@@ -1,7 +1,7 @@
 From 6f943652bbb38a62f98785082363269e5618cef2 Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 16:52:25 -0300
-Subject: [PATCH 37/38] wingtip: perf: let the config revalidation window cover
+Subject: [PATCH 37/57] wingtip: perf: let the config revalidation window cover
  raw and effective reads
 
 After the window, the remaining config signature checks in a gateway
@@ -25,7 +25,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 90 insertions(+), 20 deletions(-)
 
 diff --git a/hermes_cli/config.py b/hermes_cli/config.py
-index 28ddd32c609..689d24fb484 100644
+index 28ddd32c60..689d24fb48 100644
 --- a/hermes_cli/config.py
 +++ b/hermes_cli/config.py
 @@ -1720,9 +1720,16 @@ def _read_raw_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
@@ -124,7 +124,7 @@ index 28ddd32c609..689d24fb484 100644
                  return _copy_config_tree(hit) if want_deepcopy else hit
      except Exception:
 diff --git a/hermes_cli/config_effective.py b/hermes_cli/config_effective.py
-index c827e1e930d..cef39744948 100644
+index c827e1e930..cef3974494 100644
 --- a/hermes_cli/config_effective.py
 +++ b/hermes_cli/config_effective.py
 @@ -73,8 +73,14 @@ def load_user_config_effective(config_path: Optional[Path] = None, *, fail_close
@@ -154,7 +154,7 @@ index c827e1e930d..cef39744948 100644
  
          raw: dict[str, Any] = {}
 diff --git a/tests/hermes_cli/test_config_revalidation_window.py b/tests/hermes_cli/test_config_revalidation_window.py
-index febd259f65a..252c8383fd9 100644
+index febd259f65..252c8383fd 100644
 --- a/tests/hermes_cli/test_config_revalidation_window.py
 +++ b/tests/hermes_cli/test_config_revalidation_window.py
 @@ -173,3 +173,49 @@ def test_copied_context_shares_the_window_and_other_threads_do_not(home, config_

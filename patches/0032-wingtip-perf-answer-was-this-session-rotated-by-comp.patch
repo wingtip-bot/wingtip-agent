@@ -1,7 +1,7 @@
 From be7f49978a06137bd63c6322359695bf6fd85af0 Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 13:26:37 -0300
-Subject: [PATCH 32/38] wingtip: perf: answer "was this session rotated by
+Subject: [PATCH 32/57] wingtip: perf: answer "was this session rotated by
  compression?" from its list row
 
 recover_rotated_compression_session runs at every turn and asks
@@ -25,7 +25,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 21 insertions(+)
 
 diff --git a/agent/conversation_compression_store.py b/agent/conversation_compression_store.py
-index 3951d16588f..e442840ff6e 100644
+index 3951d16588..e442840ff6 100644
 --- a/agent/conversation_compression_store.py
 +++ b/agent/conversation_compression_store.py
 @@ -113,6 +113,11 @@ def _session_was_rotated_by_compression(session_db: Any, session_id: str, store:
@@ -41,7 +41,7 @@ index 3951d16588f..e442840ff6e 100644
          return bool(record and record.ended_at is not None and record.end_reason == "compression")
      getter = getattr(type(session_db), "get_session", None)
 diff --git a/tests/agent/test_compression_orphan_recovery.py b/tests/agent/test_compression_orphan_recovery.py
-index eb1a7616b32..c74cb3ccd8a 100644
+index eb1a7616b3..c74cb3ccd8 100644
 --- a/tests/agent/test_compression_orphan_recovery.py
 +++ b/tests/agent/test_compression_orphan_recovery.py
 @@ -42,3 +42,19 @@ def test_recover_rotated_compression_session_keeps_parent_closed_with_child(

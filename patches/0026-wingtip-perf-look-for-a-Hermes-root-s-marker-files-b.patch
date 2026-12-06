@@ -1,7 +1,7 @@
 From 9a4278efe1b245a4589957a6654f2076433c3bee Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 13:12:10 -0300
-Subject: [PATCH 26/38] wingtip: perf: look for a Hermes root's marker files
+Subject: [PATCH 26/57] wingtip: perf: look for a Hermes root's marker files
  before its tombstone folder
 
 _is_hermes_profiles_root decides whether <dir>/profiles/<name> is a named
@@ -26,7 +26,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 22 insertions(+), 3 deletions(-)
 
 diff --git a/hermes_constants.py b/hermes_constants.py
-index 1888cecacf5..6b0a58a8565 100644
+index 1888cecacf..6b0a58a856 100644
 --- a/hermes_constants.py
 +++ b/hermes_constants.py
 @@ -364,9 +364,10 @@ def _is_hermes_profiles_root(profiles_dir: Path) -> bool:
@@ -44,7 +44,7 @@ index 1888cecacf5..6b0a58a8565 100644
      except OSError:
          pass
 diff --git a/tests/test_hermes_constants.py b/tests/test_hermes_constants.py
-index ab7f7868ea8..12f7e806c19 100644
+index ab7f7868ea..12f7e806c1 100644
 --- a/tests/test_hermes_constants.py
 +++ b/tests/test_hermes_constants.py
 @@ -710,3 +710,21 @@ class TestProfileNameForHomeThroughLinks:

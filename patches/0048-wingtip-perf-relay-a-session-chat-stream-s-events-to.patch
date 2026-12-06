@@ -1,0 +1,215 @@
+From 9bd386e1859ee79387c00c336bdcab86f7907796 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 09:43:09 -0300
+Subject: [PATCH 48/57] wingtip: perf: relay a session chat stream's events to
+ the loop and the socket in batches
+
+/api/sessions/{id}/chat/stream (the session API an SDK client streams turns from) relays
+each event the turn's worker thread produces, one assistant.delta per streamed token,
+through _SessionEventQueue.enqueue: one loop.call_soon_threadsafe per event (a self-pipe
+write that wakes the owner loop, a loop iteration, a callback), then the SSE writer did
+one awaited response.write (one socket send) per frame. On a busy multiplexed gateway
+that is a loop wake-up and a syscall per token per stream: _write_to_self alone was
+~5 ms of CPU per turn at c20 with a mock model that streams a 30-word reply, and a real
+model streams hundreds of tokens per reply.
+
+enqueue now appends to a pending list under the existing lock and schedules one drain
+only when none is scheduled; the drain puts every pending event on the asyncio queue in
+enqueue order. flush() waits until nothing is pending or scheduled, so the terminal
+frames still follow every event the worker handed over. The SSE writer takes every event
+already queued after the one it awaited and sends their frames in one write, stopping at
+the end-of-stream sentinel as before. Event order, seq stamping and the disconnect path
+are unchanged; under no load each event still goes out as soon as the loop runs.
+
+Test: worker-thread events reach the queue in order with one wake-up per batch, a later
+event schedules a new drain, flush waits for a scheduled drain; the session-stream
+disconnect test now disconnects on the first delta write instead of the third write
+call, since queued frames now share a write. The api_server, session API and run suites
+pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gateway/platforms/api_server.py               | 51 ++++++++++-----
+ tests/gateway/test_session_api.py             |  4 +-
+ .../test_session_event_queue_coalescing.py    | 64 +++++++++++++++++++
+ 3 files changed, 100 insertions(+), 19 deletions(-)
+ create mode 100644 tests/gateway/test_session_event_queue_coalescing.py
+
+diff --git a/gateway/platforms/api_server.py b/gateway/platforms/api_server.py
+index 8e4213ac72..de14e8b1e4 100644
+--- a/gateway/platforms/api_server.py
++++ b/gateway/platforms/api_server.py
+@@ -978,9 +978,13 @@ class _SessionEventQueue:
+         self.session_id = session_id
+         self.run_id = run_id
+         self.seq = 0
+-        # Cross-thread puts handed to the loop and not yet applied. The loop does not order them
+-        # against the worker future's completion, so the turn's terminal frames wait on flush().
+-        self._inflight = 0
++        # Cross-thread puts handed to the loop and not yet applied, in order. The loop does not order
++        # them against the worker future's completion, so the turn's terminal frames wait on flush().
++        # One loop wake-up drains every event handed over before it runs: a streamed reply hands over
++        # one delta per token, and a self-pipe write and loop iteration per token is most of what a
++        # stream costs the owner loop.
++        self._pending: list[tuple[str, dict[str, Any]]] = []
++        self._drain_scheduled = False
+         self._inflight_lock = threading.Lock()
+ 
+     def payload(self, name: str, payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+@@ -1001,21 +1005,24 @@ class _SessionEventQueue:
+             self.queue.put_nowait(event)
+             return
+         with self._inflight_lock:
+-            self._inflight += 1
+-
+-        def _apply() -> None:
+-            try:
+-                self.queue.put_nowait(event)
+-            finally:
+-                self._settle_one()
++            self._pending.append(event)
++            if self._drain_scheduled:
++                return  # the drain already scheduled puts this one too, after the ones before it
++            self._drain_scheduled = True
+         try:
+-            self.loop.call_soon_threadsafe(_apply)
++            self.loop.call_soon_threadsafe(self._drain)
+         except RuntimeError:  # loop closed: the stream is gone, nothing left to deliver to
+-            self._settle_one()
++            with self._inflight_lock:
++                self._pending.clear()
++                self._drain_scheduled = False
+ 
+-    def _settle_one(self) -> None:
++    def _drain(self) -> None:
++        """On the loop: put every handed-over event on the queue, in the order they were enqueued."""
+         with self._inflight_lock:
+-            self._inflight -= 1
++            events, self._pending = self._pending, []
++            self._drain_scheduled = False
++        for event in events:
++            self.queue.put_nowait(event)
+ 
+     async def flush(self) -> None:
+         """Wait until every event a worker thread enqueued has reached the queue. Call it before
+@@ -1023,7 +1030,7 @@ class _SessionEventQueue:
+         otherwise lands after ``done``/``None`` and the reader never sees it."""
+         while True:
+             with self._inflight_lock:
+-                if not self._inflight:
++                if not self._pending and not self._drain_scheduled:
+                     return
+             await asyncio.sleep(0)
+ 
+@@ -3188,10 +3195,20 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
+                 except TimeoutError:
+                     await response.write(b": keepalive\n\n")
+                     continue
++                # Every event already queued goes out in one write: a streamed reply queues one delta
++                # per token, and a socket write per frame is most of what relaying it costs the loop.
++                frames = []
++                while item is not None:
++                    name, payload = item
++                    frames.append(_sse_frame(payload, event=name, ensure_ascii=False))
++                    try:
++                        item = queue.get_nowait()
++                    except asyncio.QueueEmpty:
++                        break
++                if frames:
++                    await response.write(b"".join(frames))
+                 if item is None:
+                     break
+-                name, payload = item
+-                await response.write(_sse_frame(payload, event=name, ensure_ascii=False))
+         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+             await self._drain_session_stream_task_on_disconnect(
+                 run_id, task, interrupt_message="SSE client disconnected", shield_wait=False)
+diff --git a/tests/gateway/test_session_api.py b/tests/gateway/test_session_api.py
+index 54f70e7ab6..0f88670c54 100644
+--- a/tests/gateway/test_session_api.py
++++ b/tests/gateway/test_session_api.py
+@@ -424,9 +424,9 @@ async def test_session_chat_stream_disconnect_keeps_control_refs_until_executor_
+             del request
+ 
+         async def write(self, payload):
+-            del payload
+             write_calls["count"] += 1
+-            if write_calls["count"] >= 3:
++            # The client goes away once the reply starts streaming (queued frames share one write).
++            if b"assistant.delta" in payload:
+                 raise ConnectionResetError("simulated client disconnect")
+ 
+     request = MagicMock()
+diff --git a/tests/gateway/test_session_event_queue_coalescing.py b/tests/gateway/test_session_event_queue_coalescing.py
+new file mode 100644
+index 0000000000..17694fa14b
+--- /dev/null
++++ b/tests/gateway/test_session_event_queue_coalescing.py
+@@ -0,0 +1,64 @@
++"""A session chat stream hands worker-thread events to the owner loop in batches: one loop wake-up drains every
++event enqueued before it runs, in enqueue order, and ``flush`` still waits for all of them. The SSE writer sends
++every frame already queued in one write."""
++import asyncio
++import threading
++
++from gateway.platforms.api_server import _SessionEventQueue
++
++
++def test_worker_events_reach_the_queue_in_order_with_one_wakeup_per_batch():
++    async def go():
++        events = _SessionEventQueue("sess-1", "run_1")
++        loop = asyncio.get_running_loop()
++        wakeups = []
++        real = loop.call_soon_threadsafe
++
++        def counting(cb, *args, **kwargs):
++            # Only the queue's drains: asyncio.to_thread also completes its future through this call.
++            if getattr(cb, "__func__", None) is type(events)._drain:
++                wakeups.append(cb)
++            return real(cb, *args, **kwargs)
++
++        loop.call_soon_threadsafe = counting
++        try:
++            def worker():
++                for i in range(200):
++                    events.enqueue("assistant.delta", {"delta": str(i)})
++            # The loop is blocked while the worker enqueues: everything lands in one drain.
++            t = threading.Thread(target=worker)
++            t.start()
++            t.join()
++            assert len(wakeups) == 1
++            await events.flush()
++            got = [events.queue.get_nowait() for _ in range(200)]
++            assert [p["delta"] for _, p in got] == [str(i) for i in range(200)]
++            assert [p["seq"] for _, p in got] == list(range(1, 201))
++            assert events.queue.empty()
++            # A later event schedules a new drain.
++            await asyncio.to_thread(events.enqueue, "assistant.delta", {"delta": "late"})
++            await events.flush()
++            assert events.queue.get_nowait()[1]["delta"] == "late"
++            assert len(wakeups) == 2
++        finally:
++            del loop.call_soon_threadsafe
++    asyncio.run(go())
++
++
++def test_flush_waits_for_a_scheduled_drain():
++    async def go():
++        events = _SessionEventQueue("sess-1", "run_1")
++        await asyncio.to_thread(events.enqueue, "assistant.delta", {"delta": "a"})
++        await events.flush()
++        assert events.queue.qsize() == 1
++        assert not events._pending and not events._drain_scheduled
++    asyncio.run(go())
++
++
++def test_loop_side_enqueue_is_immediate():
++    async def go():
++        events = _SessionEventQueue("sess-1", "run_1")
++        events.enqueue("assistant.delta", {"delta": "x"})
++        assert events.queue.qsize() == 1
++        await events.flush()
++    asyncio.run(go())
+-- 
+2.53.0
+

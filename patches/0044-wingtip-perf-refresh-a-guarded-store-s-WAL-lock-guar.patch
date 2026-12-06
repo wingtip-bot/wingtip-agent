@@ -1,0 +1,167 @@
+From f1522c961403b894d0242f0fd3d11599db1938a3 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 09:12:11 -0300
+Subject: [PATCH 44/57] wingtip: perf: refresh a guarded store's WAL lock guard
+ without rescanning the fd table
+
+Every 50th write on a store runs a PASSIVE checkpoint, and the checkpoint re-ran
+lockguard.hold() to cover "a -shm minted after open". hold() lists /proc/self/fd and
+fstats every descriptor of the process to find the ones on state.db and its -shm. In a
+gateway serving many profiles the process holds hundreds of descriptors (each profile's
+writer, read pool, logs, sockets), so the scan cost grows with the number of loaded
+profiles: 5.6 ms of CPU per turn at 30 profiles, c20 (own_descriptors under
+_try_wal_checkpoint), on the turn's own write path.
+
+The checkpoint now calls lockguard.refresh(): when every current guard inode (state.db
+and -shm) is already in the handle's record, it returns without scanning; an inode minted
+since (a -shm created after open, a file replaced under the path) still takes the full
+hold(). This is safe because the OFD locks hold() took are on the handle's own writer
+descriptors, which live as long as its connection (a reopened writer is guarded again by
+hold(), unchanged), and one OFD lock per inode already refuses a sibling's EXCLUSIVE; a
+descriptor opened since on a held inode (a pooled reader) needs no lock of its own.
+Open, reopen and release are unchanged.
+
+Test: a guarded checkpoint does not scan and the handle still refuses a sibling's
+EXCLUSIVE after a stray close; an inode the record lacks is still locked by a full hold;
+the existing lock-guard and deleted-WAL-generation suites pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ persistence/sqlite/_holder.py                 |  2 +-
+ persistence/sqlite/_state/lockguard.py        | 15 ++++
+ .../core/test_wal_lock_guard_refresh.py       | 84 +++++++++++++++++++
+ 3 files changed, 100 insertions(+), 1 deletion(-)
+ create mode 100644 tests/persistence_sqlite/core/test_wal_lock_guard_refresh.py
+
+diff --git a/persistence/sqlite/_holder.py b/persistence/sqlite/_holder.py
+index 412e0a0fad..b2effddb57 100644
+--- a/persistence/sqlite/_holder.py
++++ b/persistence/sqlite/_holder.py
+@@ -1306,7 +1306,7 @@ class StoreHolder:
+                 if self._conn is None:
+                     return  # closed underneath the timer: nothing to checkpoint, nothing to re-guard
+                 if self._wal_lock_guard:
+-                    _lockguard.hold(self.db_path, self._wal_lock_guard)  # a -shm minted after open
++                    _lockguard.refresh(self.db_path, self._wal_lock_guard)  # a -shm minted after open
+                 result = self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                 if result and result[1] > 0:
+                     logger.debug("WAL checkpoint: %d/%d pages checkpointed", result[2], result[1])
+diff --git a/persistence/sqlite/_state/lockguard.py b/persistence/sqlite/_state/lockguard.py
+index 7b0d190569..65ed653d46 100644
+--- a/persistence/sqlite/_state/lockguard.py
++++ b/persistence/sqlite/_state/lockguard.py
+@@ -171,6 +171,21 @@ def hold(db_path, held: Optional[Held] = None) -> Held:
+     return held
+ 
+ 
++def refresh(db_path, held: Held) -> Held:
++    """:func:`hold` for a handle that is already guarded (the periodic checkpoint): lock an inode minted
++    since *held* was recorded (a ``-shm`` created after open, a file replaced under the path), and skip
++    the scan of this process's whole descriptor table when every current inode is already held. The
++    locks :func:`hold` took live on the handle's own descriptors, which stay open as long as its
++    connection does (a reopened connection is guarded again by :func:`hold`), and one OFD lock per
++    inode is enough to refuse a sibling's EXCLUSIVE; so a descriptor opened since on a held inode
++    (another pooled reader) needs no lock of its own."""
++    if not supported() or not held:
++        return hold(db_path, held)
++    if set(_guard_ranges(db_path)) <= set(held):
++        return held
++    return hold(db_path, held)
++
++
+ def release(held: Held) -> None:
+     """Drop this handle's claim. The last handle on an inode unlocks the range on every descriptor
+     still referencing it. Call BEFORE the handle's own close so SQLite's close-time reset sees only
+diff --git a/tests/persistence_sqlite/core/test_wal_lock_guard_refresh.py b/tests/persistence_sqlite/core/test_wal_lock_guard_refresh.py
+new file mode 100644
+index 0000000000..9ee231b13b
+--- /dev/null
++++ b/tests/persistence_sqlite/core/test_wal_lock_guard_refresh.py
+@@ -0,0 +1,84 @@
++"""The periodic checkpoint refreshes the WAL lock guard without rescanning the process's descriptors.
++
++``hold`` locks the guard ranges on every descriptor this process has open on ``state.db`` and its ``-shm``,
++which means listing and ``fstat``-ing the whole fd table (hundreds of descriptors in a gateway serving many
++profiles). The checkpoint (every 50 writes per store) only needs to cover an inode minted since the handle
++was guarded; the descriptors it guarded at open stay locked while the connection lives. Linux-only.
++"""
++
++import os
++import subprocess
++import sys
++
++import pytest
++
++from persistence.sqlite._state import lockguard as lg
++from persistence.sqlite.conversation._store.messages import append_message
++from tests.persistence_sqlite.core._wal_generation import make_db, pin_wal, require_wal
++
++pytestmark = pytest.mark.platforms("linux")
++
++
++def _foreign_exclusive_ok(path: str) -> bool:
++    code = (
++        "import fcntl, os, struct, sys\n"
++        f"fd = os.open({path!r}, os.O_RDWR)\n"
++        "lk = struct.pack('@hhqqi', fcntl.F_WRLCK, 0, 0x40000002, 510, 0)\n"
++        "try:\n    fcntl.fcntl(fd, 37, lk); print('EXCLUSIVE_ACQUIRED')\n"
++        "except BlockingIOError:\n    print('REFUSED')\n"
++    )
++    return "EXCLUSIVE_ACQUIRED" in subprocess.run(
++        [sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
++
++
++def _count_scans(monkeypatch):
++    scans = []
++    real = lg.own_descriptors
++
++    def counted():
++        scans.append(1)
++        return real()
++
++    monkeypatch.setattr(lg, "own_descriptors", counted)
++    return scans
++
++
++def test_checkpoint_of_a_guarded_handle_does_not_scan_descriptors(tmp_path, monkeypatch):
++    pin_wal(monkeypatch)
++    db = make_db(tmp_path / "state.db", "s", "seed")
++    try:
++        require_wal(db)
++        assert db._wal_lock_guard
++        held = dict(db._wal_lock_guard)
++        scans = _count_scans(monkeypatch)
++        db._try_wal_checkpoint()
++        assert scans == []
++        assert db._wal_lock_guard == held
++        for name in ("state.db", "state.db-shm"):  # a stray close: the guard still refuses a sibling
++            os.close(os.open(tmp_path / name, os.O_RDONLY))
++        assert not _foreign_exclusive_ok(str(db.db_path))
++        append_message(db, "s", role="user", content="after")
++    finally:
++        db.close()
++    assert _foreign_exclusive_ok(str(db.db_path)) and not lg._HANDLES
++
++
++def test_refresh_guards_an_inode_minted_after_the_handle_was_guarded(tmp_path, monkeypatch):
++    pin_wal(monkeypatch)
++    db = make_db(tmp_path / "state.db", "s", "seed")
++    try:
++        require_wal(db)
++        shm = os.stat(f"{db.db_path}-shm")
++        shm_ident = (shm.st_dev, shm.st_ino)
++        # The handle was guarded before its -shm existed: the refresh must lock it (a full hold).
++        db._wal_lock_guard.pop(shm_ident, None)
++        if lg._HANDLES.get(shm_ident, 0) > 1:
++            lg._HANDLES[shm_ident] -= 1
++        else:
++            lg._HANDLES.pop(shm_ident, None)
++        scans = _count_scans(monkeypatch)
++        db._try_wal_checkpoint()
++        assert scans and shm_ident in db._wal_lock_guard
++    finally:
++        db.close()
++    assert not lg._HANDLES
+-- 
+2.53.0
+

@@ -1,0 +1,252 @@
+From da6c8c63c6d8bace1ee485b85a5e610fa632414a Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 09:38:33 -0300
+Subject: [PATCH 47/57] wingtip: perf: read a session's routing columns without
+ the full row on the turn path
+
+Three gateway reads that run on every API turn fetched the whole SessionRecord through
+sessions.get() (a token-delta flush, then the row JOINed twice to system_prompts for the
+stored prompt and tool list, tens of KB of overflow pages, and a ~60-field record) to
+use a handful of small columns:
+
+- SessionLifecycleMixin._is_session_ended_in_db (twice per turn, from
+  get_or_create_session): end_reason and the model_config delegate markers;
+- restore_api_session (admission and drain): source, session_key, chat_id, user_id,
+  title, hidden;
+- reopen_api_session (drain): end_reason.
+
+Under load each full-row read cost ~1-1.3 ms of thread CPU against ~0.25 ms for a narrow
+one (statement-caller timings, 30 profiles, c20).
+
+Add sessions.route(session_id) -> SessionRoute: those columns as the full row reads them
+(model_config decoded exactly as session_record decodes it), None for a missing row,
+selected from the sessions row alone. The token flush get() runs first only applies usage
+deltas (tokens, cost, model, prompt-cache clock), none of which is a routing column. The
+verb is added to the SessionRepository protocol, the SQLite repository and the contract
+reference, with a contract case (live, ended and reopened rows match the full row; a
+missing row reads None).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gateway/session_api.py                        |  4 +--
+ gateway/session_lifecycle.py                  |  4 +--
+ persistence/conversation/sessions.py          | 23 +++++++++++++++++
+ persistence/sqlite/conversation/sessions.py   | 17 ++++++++++++-
+ .../conversation/sessions_listing.py          | 12 +++++++++
+ .../test_session_reads_contract.py            | 25 +++++++++++++++++++
+ .../test_session_store_runtime_stale_guard.py |  2 ++
+ 7 files changed, 82 insertions(+), 5 deletions(-)
+
+diff --git a/gateway/session_api.py b/gateway/session_api.py
+index 20c3dd4bb3..b2fe0b5984 100644
+--- a/gateway/session_api.py
++++ b/gateway/session_api.py
+@@ -246,7 +246,7 @@ def reopen_api_session(authority, ref):
+     conversation its chat moved past (gateway/session_detached.py), whose row the chat's /new ended."""
+     target = authority.physical_target(ref)
+     persistence = authority_persistence(authority)
+-    row = persistence.sessions.get(target)
++    row = persistence.sessions.route(target)
+     if row is not None and row.end_reason is not None:
+         persistence.sessions.reopen(target)
+ 
+@@ -273,7 +273,7 @@ def restore_api_session(authority, session_id):
+         # still places the turn's runtime scope (``bind_api_session``), so it must name this profile.
+         raise AuthorityRefusal('profile_mismatch')
+     _pin_api_identity(authority.runner, source, transport_profile=entry.transport_profile)
+-    row = persistence.sessions.get(session_id)
++    row = persistence.sessions.route(session_id)  # the routing columns: not the stored prompt and tool list
+     if (receipt.session_id != session_id or entry.session_id != session_id
+             or source.platform != Platform.API_SERVER or source.chat_id != session_id
+             or row is None or row.source != receipt.storage_source
+diff --git a/gateway/session_lifecycle.py b/gateway/session_lifecycle.py
+index 2708a70733..d6b7c9ac6b 100644
+--- a/gateway/session_lifecycle.py
++++ b/gateway/session_lifecycle.py
+@@ -108,12 +108,12 @@ class SessionLifecycleMixin:
+         if not store or not session_id:
+             return False
+         try:
+-            row = store.sessions.get(session_id)
++            row = store.sessions.route(session_id)  # the routing columns: not the stored prompt and tool list
+         except Exception:
+             return False
+         # A delegate subagent's row is never a chat's conversation: a route left naming one (written while
+         # the subagent captured the thread, #138210) is stale, so recovery hands the chat back to its owner.
+-        return row is None or row.end_reason is not None or is_delegate_child_row(row.as_session_row())
++        return row is None or row.end_reason is not None or is_delegate_child_row({"model_config": row.model_config})
+ 
+     def _local_receipt_target(self, entry: Optional[SessionEntry]) -> Optional[str]:
+         """The physical target the authority's receipt names for *entry*'s local route, else None
+diff --git a/persistence/conversation/sessions.py b/persistence/conversation/sessions.py
+index df41b89898..b3eaa977d8 100644
+--- a/persistence/conversation/sessions.py
++++ b/persistence/conversation/sessions.py
+@@ -78,6 +78,7 @@ __all__ = [
+     "SessionLineageKind",
+     "SessionListEntry",
+     "SessionListRow",
++    "SessionRoute",
+     "SessionRuntimeCounters",
+     "SessionOrder",
+     "SessionQuery",
+@@ -596,6 +597,23 @@ class SessionListRow:
+     archived: bool
+ 
+ 
++@dataclass(frozen=True, slots=True)
++class SessionRoute:
++    """The columns a gateway reads to route a turn to a row and fence it (``SessionRecord``'s fields of the same
++    names): its surface and routing identity, title and visibility, whether it ended, and its ``model_config``
++    (the delegate/fork markers)."""
++
++    session_id: SessionId
++    source: str
++    session_key: Optional[str]
++    chat_id: Optional[str]
++    user_id: Optional[str]
++    title: Optional[str]
++    hidden: bool
++    end_reason: Optional[str]
++    model_config: Mapping[str, JsonValue]
++
++
+ @dataclass(frozen=True, slots=True)
+ class SessionRuntimeCounters:
+     """A row's runtime CAS counters (``SessionRecord.runtime_revision`` / ``runtime_generation``)."""
+@@ -1207,6 +1225,11 @@ class SessionRepository(Protocol):
+         """One row's runtime revision and generation; ``None`` when the row does not exist."""
+         ...
+ 
++    def route(self, session_id: SessionId) -> Optional[SessionRoute]:
++        """One row's routing columns, as ``get`` reads them, without its stored prompt or tool list; ``None`` when
++        the row does not exist."""
++        ...
++
+     def summary(self, session_id: SessionId, *, compact_rows: bool = False) -> Optional[SessionListEntry]:
+         """One row with the listing facets, unprojected."""
+         ...
+diff --git a/persistence/sqlite/conversation/sessions.py b/persistence/sqlite/conversation/sessions.py
+index 333aa87301..6b8b46c3f7 100644
+--- a/persistence/sqlite/conversation/sessions.py
++++ b/persistence/sqlite/conversation/sessions.py
+@@ -20,7 +20,7 @@ from persistence.conversation.sessions import (
+     RecentSessionEntry, ReplaceSessionConfig, RosterSession, RosterSessions, RosterWorker, RuntimeLock,
+     SessionCountQuery, SessionCwdUsage, SessionEdge, SessionExists, SessionFacetEntry, SessionLifecycleStatus,
+     SessionLineageKind, SessionListEntry, SessionListRow, SessionOrder, SessionQuery, SessionRecencyEntry,
+-    SessionRecord, SessionRuntimeCounters, SessionWindow, SkillScaffoldedSession, TitleConflict, TitleSource, is_corrupt_model_config,
++    SessionRecord, SessionRoute, SessionRuntimeCounters, SessionWindow, SkillScaffoldedSession, TitleConflict, TitleSource, is_corrupt_model_config,
+ )
+ from session_rules import onboarding_flow
+ from session_rules.legacy_local import same_owner
+@@ -910,6 +910,21 @@ class SQLiteSessionRepository:
+         return SessionRuntimeCounters(
+             runtime_revision=int(row["runtime_revision"] or 0), runtime_generation=int(row["runtime_generation"] or 0))
+ 
++    def route(self, session_id: SessionId) -> Optional[SessionRoute]:
++        """The routing columns alone: ``get`` would flush token deltas (which never touch these columns) and JOIN the
++        stored prompt and tool list, tens of KB per row."""
++        holder = self._store.holder()
++        with refusals(holder, session_id):
++            row = holder._read_one(
++                "SELECT id, source, session_key, chat_id, user_id, title, hidden, end_reason, model_config "
++                "FROM sessions WHERE id = ?", (session_id,))
++        if row is None:
++            return None
++        return SessionRoute(
++            session_id=SessionId(row["id"]), source=row["source"], session_key=row["session_key"],
++            chat_id=row["chat_id"], user_id=row["user_id"], title=row["title"], hidden=bool(row["hidden"]),
++            end_reason=row["end_reason"], model_config=_parse_model_config(row["model_config"]))  # session_record's decode
++
+     def summary(self, session_id: SessionId, *, compact_rows: bool = False) -> Optional[SessionListEntry]:
+         holder = self._store.holder()
+         with refusals(holder, session_id):
+diff --git a/tests/contracts/_reference/conversation/sessions_listing.py b/tests/contracts/_reference/conversation/sessions_listing.py
+index b9d65e8372..c46c905411 100644
+--- a/tests/contracts/_reference/conversation/sessions_listing.py
++++ b/tests/contracts/_reference/conversation/sessions_listing.py
+@@ -45,6 +45,7 @@ from persistence.conversation.sessions import (
+     SessionQuery,
+     SessionRecencyEntry,
+     SessionRecord,
++    SessionRoute,
+     SessionRuntimeCounters,
+     SessionWindow,
+     SkillScaffoldedSession,
+@@ -412,6 +413,17 @@ class SessionListingMixin:
+         record = self._listed_record(scope, row)
+         return SessionRuntimeCounters(runtime_revision=record.runtime_revision, runtime_generation=record.runtime_generation)
+ 
++    def route(self, session_id: SessionId) -> Optional[SessionRoute]:
++        scope = self._backend.scope
++        row = self._table(scope).get(session_id)
++        if row is None:
++            return None
++        record = self._listed_record(scope, row)
++        return SessionRoute(
++            session_id=record.session_id, source=record.source, session_key=record.session_key,
++            chat_id=record.chat_id, user_id=record.user_id, title=record.title, hidden=record.hidden,
++            end_reason=record.end_reason, model_config=record.model_config)
++
+     # ── counts ────────────────────────────────────────────────────────────
+ 
+     def _counted(self, scope: ProfileScope, query: SessionCountQuery) -> list[dict[str, Any]]:
+diff --git a/tests/contracts/conversation/test_session_reads_contract.py b/tests/contracts/conversation/test_session_reads_contract.py
+index 19d9c4d8c2..a1ac819863 100644
+--- a/tests/contracts/conversation/test_session_reads_contract.py
++++ b/tests/contracts/conversation/test_session_reads_contract.py
+@@ -20,6 +20,7 @@ from persistence.conversation.sessions import (
+     SessionLineageKind,
+     SessionListRow,
+     SessionQuery,
++    SessionRoute,
+     SessionRuntimeCounters,
+     SessionWindow,
+     TitleConflict,
+@@ -283,6 +284,30 @@ def test_runtime_counters_are_the_rows_runtime_columns(backend, scope_a):
+     assert store_a.sessions.runtime_counters(SessionId("rc-missing")) is None
+ 
+ 
++def test_route_is_the_rows_routing_columns(backend, scope_a):
++    store_a = backend.open(scope_a)
++    sid = SessionId("rt-1")
++    store_a.sessions.create(_new("rt-1", source="api_server", session_key="agent:main:api_server:dm:rt-1",
++                                 chat_id="rt-1", user_id="api", model="m1", system_prompt="a long prompt " * 50,
++                                 model_config={"_delegate_from": "parent", "k": [1, 2]}))
++    store_a.sessions.set_title(sid, "Routed")
++    store_a.sessions.set_hidden(sid, True)
++
++    def expected():
++        row = store_a.sessions.get(sid)
++        return SessionRoute(session_id=row.session_id, source=row.source, session_key=row.session_key,
++                            chat_id=row.chat_id, user_id=row.user_id, title=row.title, hidden=row.hidden,
++                            end_reason=row.end_reason, model_config=row.model_config)
++
++    # CONTRACT: the route reads what the full row reads for those columns, live and ended; a missing row reads None.
++    assert store_a.sessions.route(sid) == expected()
++    store_a.sessions.end(sid, "cli_close")
++    assert store_a.sessions.route(sid) == expected() and store_a.sessions.route(sid).end_reason == "cli_close"
++    store_a.sessions.reopen(sid)
++    assert store_a.sessions.route(sid) == expected() and store_a.sessions.route(sid).end_reason is None
++    assert store_a.sessions.route(SessionId("rt-missing")) is None
++
++
+ # ── the live listing ──────────────────────────────────────────────────────────
+ 
+ 
+diff --git a/tests/gateway/test_session_store_runtime_stale_guard.py b/tests/gateway/test_session_store_runtime_stale_guard.py
+index d5b6dd0584..81f7d8f6aa 100644
+--- a/tests/gateway/test_session_store_runtime_stale_guard.py
++++ b/tests/gateway/test_session_store_runtime_stale_guard.py
+@@ -52,6 +52,8 @@ def _db_returning(rows: dict) -> MagicMock:
+     db = MagicMock()
+     db.get_session.side_effect = lambda sid: rows.get(sid)
+     db.sessions.get.side_effect = lambda sid: _record(rows[sid]) if sid in rows else None
++    # The routing columns the stale check reads (``sessions.route``).
++    db.sessions.route.side_effect = lambda sid: _record({"model_config": {}, **rows[sid]}) if sid in rows else None
+     # By default recovery finds nothing (forces a fresh session).
+     db.routing.latest_session_for_peer.return_value = None
+     # No compression continuation → the tip is the session itself (identity),
+-- 
+2.53.0
+

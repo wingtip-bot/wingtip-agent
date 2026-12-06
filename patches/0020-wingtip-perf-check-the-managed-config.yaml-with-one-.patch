@@ -1,7 +1,7 @@
 From e2beb5e97634118b3d6d29eaf842889a5de9fdff Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 12:45:45 -0300
-Subject: [PATCH 20/38] wingtip: perf: check the managed config.yaml with one
+Subject: [PATCH 20/57] wingtip: perf: check the managed config.yaml with one
  stat per config cache check
 
 _load_config_cache_sig re-validates the merged config cache on every
@@ -33,7 +33,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 62 insertions(+), 14 deletions(-)
 
 diff --git a/hermes_cli/config.py b/hermes_cli/config.py
-index 073ef500ea8..58148f63a31 100644
+index 073ef500ea..58148f63a3 100644
 --- a/hermes_cli/config.py
 +++ b/hermes_cli/config.py
 @@ -43,7 +43,7 @@ from hermes_constants import (
@@ -59,7 +59,7 @@ index 073ef500ea8..58148f63a31 100644
          return None, None
      return user_sig, (*(user_sig or (0, 0, 0, 0, "")), *managed_sig)
 diff --git a/hermes_cli/managed_scope.py b/hermes_cli/managed_scope.py
-index b67d5ec06ee..791f710e98b 100644
+index b67d5ec06e..791f710e98 100644
 --- a/hermes_cli/managed_scope.py
 +++ b/hermes_cli/managed_scope.py
 @@ -3,8 +3,8 @@
@@ -123,7 +123,7 @@ index b67d5ec06ee..791f710e98b 100644
  
  def invalidate_managed_cache() -> None:
 diff --git a/tests/hermes_cli/test_managed_scope_config.py b/tests/hermes_cli/test_managed_scope_config.py
-index 61ad3944de2..96ec51b3f5d 100644
+index 61ad3944de..96ec51b3f5 100644
 --- a/tests/hermes_cli/test_managed_scope_config.py
 +++ b/tests/hermes_cli/test_managed_scope_config.py
 @@ -101,3 +101,35 @@ def test_managed_bare_string_model_flattens_to_default_on_load(homes):

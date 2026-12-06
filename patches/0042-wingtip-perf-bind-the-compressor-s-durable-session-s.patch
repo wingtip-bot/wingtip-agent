@@ -1,0 +1,207 @@
+From d093839552020953d5f33bf83b21d640aaf63808 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 09:08:57 -0300
+Subject: [PATCH 42/57] wingtip: perf: bind the compressor's durable session
+ state once per agent build
+
+init_agent bound the built-in ContextCompressor to the agent's session twice: once in
+_build_context_engine (bind_session_state) and again, microseconds later, through the
+engine hook on_session_start in _inject_context_engine_tools, which for the built-in
+compressor is the same bind on the same store and session. Each bind is eight reads of
+the session row (failure cooldown, four counters, three model_config keys), so every
+agent build ran sixteen SQLite statements where eight carry the information. On a
+multiplexed gateway where each new conversation builds an agent (an API client opening a
+session per message) that was 14 of the 65 reads a turn makes (statement-caller counts,
+30 profiles, c20).
+
+_inject_context_engine_tools now passes session_state_bound=True to on_session_start when
+the engine is a ContextCompressor and _build_context_engine bound this same session id;
+ContextCompressor.on_session_start then skips the re-read (nothing else in that path runs
+outside a compression boundary). Every other caller of on_session_start (session
+transitions, compression boundaries, plugin hosts) still re-binds, a different session id
+still binds, and plugin engines never receive the keyword, so their hook signature is
+untouched.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ agent/agent_init.py                           |  10 +-
+ agent/context_compressor.py                   |   7 +-
+ .../test_context_compressor_init_bind.py      | 113 ++++++++++++++++++
+ 3 files changed, 128 insertions(+), 2 deletions(-)
+ create mode 100644 tests/agent/test_context_compressor_init_bind.py
+
+diff --git a/agent/agent_init.py b/agent/agent_init.py
+index 4da4cc1b6b..c98eb44da7 100644
+--- a/agent/agent_init.py
++++ b/agent/agent_init.py
+@@ -1851,6 +1851,7 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
+         with suppress(Exception):
+             _bind_session_state(session_db=context_engine_session_db(agent, session_db), session_id=agent.session_id,
+                                 **context_engine_persistence(_bind_session_state, persistence))
++            agent._context_engine_bound_session_id = agent.session_id
+     agent.compression_enabled = cs.enabled
+     agent.compression_in_place = cs.in_place
+     _cc = agent.context_compressor
+@@ -1989,12 +1990,19 @@ def _inject_context_engine_tools(agent):
+                 _names.add(_tname)
+ 
+     if agent.context_compressor:
++        # The built-in compressor's on_session_start re-binds the durable row state _build_context_engine just
++        # bound for this same session (eight reads of one row); tell it so. Plugin engines get the documented
++        # kwargs only.
++        bound = {}
++        if (isinstance(agent.context_compressor, ContextCompressor) and agent.session_id
++                and getattr(agent, "_context_engine_bound_session_id", None) == agent.session_id):
++            bound["session_state_bound"] = True
+         try:
+             agent.context_compressor.on_session_start(
+                 agent.session_id, hermes_home=str(get_hermes_home()),
+                 platform=agent.platform or "cli", model=agent.model,
+                 context_length=getattr(agent.context_compressor, "context_length", 0),
+-                conversation_id=getattr(agent, "_gateway_session_key", None),
++                conversation_id=getattr(agent, "_gateway_session_key", None), **bound,
+             )
+         except Exception as _ce_err:
+             _ra().logger.debug("Context engine on_session_start: %s", _ce_err)
+diff --git a/agent/context_compressor.py b/agent/context_compressor.py
+index 97e5f44544..b8e7999164 100644
+--- a/agent/context_compressor.py
++++ b/agent/context_compressor.py
+@@ -2232,9 +2232,14 @@ class ContextCompressor(
+         self._load_proactive_prune_rearm_tokens()
+ 
+     def on_session_start(self, session_id: str, **kwargs) -> None:
+-        """Bind session-scoped compression state for a new or resumed session."""
++        """Bind session-scoped compression state for a new or resumed session. ``session_state_bound=True``: the
++        caller (agent init) has just bound this same session on this compressor, so its durable state is not
++        read again."""
+         super().on_session_start(session_id, **kwargs)
+         boundary_reason = kwargs.get("boundary_reason")
++        if (kwargs.get("session_state_bound") and boundary_reason is None and "session_db" not in kwargs
++                and (session_id or "") == self._session_id):
++            return
+         old_session_id = kwargs.get("old_session_id")
+         if "session_db" in kwargs:
+             session_db, persistence = kwargs["session_db"], kwargs.get("persistence")
+diff --git a/tests/agent/test_context_compressor_init_bind.py b/tests/agent/test_context_compressor_init_bind.py
+new file mode 100644
+index 0000000000..9fdda9d152
+--- /dev/null
++++ b/tests/agent/test_context_compressor_init_bind.py
+@@ -0,0 +1,113 @@
++"""Agent init binds the built-in compressor's durable session state once.
++
++``_build_context_engine`` binds the compressor to the agent's session (eight reads of its row) and
++``_inject_context_engine_tools`` then fires ``on_session_start`` for the same session. The built-in
++compressor is told the state is already bound (``session_state_bound``) and does not read it again;
++every other caller of ``on_session_start`` still re-binds, and plugin engines never see the keyword.
++"""
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import patch
++
++from agent import agent_init
++from agent.context_compressor import ContextCompressor
++from persistence.sqlite.conversation._store import compression as compression_store
++from tests.fixtures.storage_seed import seed_session
++from tests.gateway.fixtures.storage_handles import storage_handle
++
++
++def _compressor() -> ContextCompressor:
++    with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
++        return ContextCompressor(model="test/model", threshold_percent=0.85, protect_first_n=2, protect_last_n=2,
++                                 quiet_mode=True)
++
++
++def _counting_reads(monkeypatch):
++    calls = []
++    real = compression_store._read_session_number
++
++    def counted(holder, column, session_id, cast, zero):
++        calls.append((column, session_id))
++        return real(holder, column, session_id, cast, zero)
++
++    monkeypatch.setattr(compression_store, "_read_session_number", counted)
++    return calls
++
++
++def test_session_state_bound_skips_the_second_bind(tmp_path: Path, monkeypatch):
++    db = storage_handle(tmp_path)
++    seed_session(db, "s1", "cli")
++    db.lineage.set_compression_ineffective_count("s1", 2)
++    cc = _compressor()
++    calls = _counting_reads(monkeypatch)
++    cc.bind_session_state(db, "s1", persistence=db)
++    assert calls and cc._ineffective_compression_count == 2
++    calls.clear()
++
++    cc.on_session_start("s1", session_state_bound=True)
++    assert calls == []
++    assert cc._ineffective_compression_count == 2
++    assert cc._session_id == "s1" and cc._persistence is db
++
++
++def test_on_session_start_without_the_flag_still_rebinds(tmp_path: Path, monkeypatch):
++    db = storage_handle(tmp_path)
++    seed_session(db, "s1", "cli")
++    cc = _compressor()
++    cc.bind_session_state(db, "s1", persistence=db)
++    db.lineage.set_compression_ineffective_count("s1", 1)  # changed after the bind
++    calls = _counting_reads(monkeypatch)
++
++    cc.on_session_start("s1")
++    assert calls
++    assert cc._ineffective_compression_count == 1
++
++
++def test_flag_for_another_session_still_binds_it(tmp_path: Path, monkeypatch):
++    db = storage_handle(tmp_path)
++    seed_session(db, "s1", "cli")
++    seed_session(db, "s2", "cli")
++    db.lineage.set_compression_ineffective_count("s2", 2)
++    cc = _compressor()
++    cc.bind_session_state(db, "s1", persistence=db)
++
++    cc.on_session_start("s2", session_state_bound=True)
++    assert cc._session_id == "s2"
++    assert cc._ineffective_compression_count == 2
++
++
++def _agent(engine, *, bound_session):
++    agent = SimpleNamespace(context_compressor=engine, tools=None, enabled_toolsets=None, session_id="s1",
++                            platform="api_server", model="m", _gateway_session_key=None)
++    if bound_session is not None:
++        agent._context_engine_bound_session_id = bound_session
++    return agent
++
++
++def test_init_tells_the_built_in_compressor_its_state_is_bound():
++    seen = []
++
++    class Recording(ContextCompressor):
++        def on_session_start(self, session_id, **kwargs):
++            seen.append(kwargs.get("session_state_bound"))
++
++    engine = Recording.__new__(Recording)
++    agent_init._inject_context_engine_tools(_agent(engine, bound_session="s1"))
++    agent_init._inject_context_engine_tools(_agent(engine, bound_session=None))
++    agent_init._inject_context_engine_tools(_agent(engine, bound_session="other"))
++    assert seen == [True, None, None]
++
++
++def test_plugin_engines_never_get_the_keyword():
++    seen = []
++
++    class PluginEngine:
++        def get_tool_schemas(self):
++            return []
++
++        def on_session_start(self, session_id, *, hermes_home=None, platform=None, model=None, context_length=0,
++                             conversation_id=None):
++            seen.append(session_id)
++
++    agent_init._inject_context_engine_tools(_agent(PluginEngine(), bound_session="s1"))
++    assert seen == ["s1"]
+-- 
+2.53.0
+

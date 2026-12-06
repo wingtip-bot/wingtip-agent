@@ -63,6 +63,10 @@ failure that does not also happen on unmodified a428f534).
 | 0039 | plugins/platforms/telegram/adapter.py | TELEGRAM_WEBHOOK_PORT/_HOST read from the launch process under multiplex: every Telegram bot after the first failed to bind its webhook listener (needed by Wingtip's Telegram webhook) | not yet |
 | 0040 | gateway/config.py, config_env.py, session_local_recovery.py | Bundled platform manifests re-parsed on every profile serve (config env pass and receipt heal): 123 ms CPU per serve | not yet; main fixed the config half (#160281) |
 | 0041 | scripts/whatsapp-bridge/bridge.js, bridge_helpers.js | Backport of upstream 0f30988f2b (not a perf patch): the bridge asked only fetchLatestBaileysVersion(), whose answer is stale, so WhatsApp closed every connect and pairing with 405 (measured Dec 6, 2026 with 0.23.5). Now the newest of that and web.whatsapp.com's build | upstream main already |
+| 0042-0051 | agent compressor, gateway API admission, persistence sqlite (WAL guard, approval owner, delegation ledgers, routing columns), session chat stream relay, plugin catalog, dashboard auth, redaction policy | Round 4, main loop: fewer row reads and rebuilds per turn (reads per turn 63 to 52), stream events relayed in batches, plugin catalog listed once | not yet |
+| 0052-0053 | plugins/platforms/telegram/adapter.py | Telegram reload made 5 Bot API calls (setWebhook, setMyCommands...) even when nothing changed: now 1 (-0.19 s per serve); DoH fallback-IP discovery reused across cold connects | not yet |
+| 0054-0055 | gateway/platforms/whatsapp, scripts/whatsapp-bridge | WhatsApp bridge long-polled instead of asked once a second; V8 young generation capped (72 to 56 MB RSS per number) | not yet |
+| 0056-0057 | tools/mcp | MCP content-type preflight skipped for a URL that already handshook; lazy servers registered from the schema cache on mcp 2.x (the server sends ttl_ms=0, so lazy never used the cache): a lazy server makes no request when its agent loads | not yet; 0057 is a bug fix worth upstreaming |
 
 Measured together (30 profiles, 1.5 CPU, mock model 1.5 s, base and patched
 interleaved): saturation 1.9 to 3.2 turns/s (+70%); c20 p50 9.5 to 5.7 s; CPU
@@ -76,3 +80,6 @@ Round 3 (0034-0038), against rounds 1-2 (30 profiles, 1.5 CPU, 1.5 s mock, inter
 
 Telegram (0039-0040), 20 Telegram profiles in webhook mode, 40 unload+load cycles, mock Bot API, interleaved
 A/B/A/B: 466 to 341 ms CPU per serve (-27%), 574 to 466 ms wall.
+
+Round 4 (0042-0057), against rounds 1-3 (30 profiles, 1.5 CPU, 1.5 s mock, interleaved): CPU per message -3 to -11%,
+first load of a profile -30%, idle process CPU -11%; Telegram serve 5 to 1 Bot API calls; WhatsApp bridge 72 to 56 MB per number.

@@ -1,0 +1,94 @@
+From 69570481ad9d5b8f3d7c58c7d29242af90b24dbb Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 09:13:18 -0300
+Subject: [PATCH 45/57] wingtip: perf: read a turn's approval-owner generation
+ from the row's runtime counters
+
+TurnRunner.__init__ runs once per gateway turn and read the owning session with
+sessions.get() to use one integer, runtime_generation, and the row's existence. get()
+flushes queued token deltas and JOINs the stored system prompt and tool list (tens of KB
+of overflow pages per row), so it was ~0.9 ms of thread CPU per turn at c20 (30
+profiles), against ~0.25 ms for a narrow read.
+
+It now uses sessions.runtime_counters(), the narrow verb SessionAuthority._handle already
+reads the same counters with; a missing row still fails the turn with the same TypeError.
+The token flush never touches the runtime counters, so the value is the same.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gateway/run_turn_runner.py                    |  3 +-
+ .../test_turn_runner_owner_counters.py        | 28 +++++++++++++++++++
+ tests/gateway/test_turn_runner_owner_row.py   |  4 +--
+ 3 files changed, 32 insertions(+), 3 deletions(-)
+ create mode 100644 tests/gateway/test_turn_runner_owner_counters.py
+
+diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
+index 11b8a1005d..064f2db6f8 100644
+--- a/gateway/run_turn_runner.py
++++ b/gateway/run_turn_runner.py
+@@ -254,7 +254,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
+                 if (store := authority_persistence(authority)) is None:
+                     raise StoreUnavailable(f"no storage handle for {authority.profile_id}")
+                 # A live session without its row fails the turn with the error reading the absent row raises.
+-                if (row := store.sessions.get(owner_id)) is None:
++                # The counters only: the full row (``sessions.get``) JOINs the stored prompt and tool list.
++                if (row := store.sessions.runtime_counters(owner_id)) is None:
+                     raise TypeError("'NoneType' object is not subscriptable")
+                 generation = row.runtime_generation
+                 self._approval_owner = (authority, owner_id, generation)
+diff --git a/tests/gateway/test_turn_runner_owner_counters.py b/tests/gateway/test_turn_runner_owner_counters.py
+new file mode 100644
+index 0000000000..bc435ebb7b
+--- /dev/null
++++ b/tests/gateway/test_turn_runner_owner_counters.py
+@@ -0,0 +1,28 @@
++"""TurnRunner reads its approval owner's execution generation from the row's runtime counters, not the
++full session row (which JOINs the stored system prompt and tool list)."""
++from types import SimpleNamespace
++
++import pytest
++
++from gateway.run_turn_runner import TurnRunner
++from gateway.session_api_turn import admit_api_turn
++
++
++def _ctx(owner, sid):
++    return SimpleNamespace(source=owner.sessions[sid].source, session_id=sid)
++
++
++def test_owner_generation_comes_from_the_runtime_counters(api, owner, monkeypatch):
++    _, ref, _row = admit_api_turn(api, session_id='gen', request_id='r1', user_message='hi', conversation_history=[])
++    expected = owner.persistence.sessions.get(ref.session_id).runtime_generation
++    sessions = type(owner.persistence.sessions)
++    monkeypatch.setattr(sessions, 'get', lambda *a, **k: pytest.fail('TurnRunner read the full session row'))
++    turn = TurnRunner(owner.runner, _ctx(owner, ref.session_id))
++    assert turn._approval_owner == (owner, ref.session_id, expected)
++
++
++def test_a_live_session_without_its_row_still_fails_the_turn(api, owner, monkeypatch):
++    _, ref, _row = admit_api_turn(api, session_id='gone', request_id='r1', user_message='hi', conversation_history=[])
++    monkeypatch.setattr(type(owner.persistence.sessions), 'runtime_counters', lambda *a, **k: None)
++    with pytest.raises(TypeError):
++        TurnRunner(owner.runner, _ctx(owner, ref.session_id))
+diff --git a/tests/gateway/test_turn_runner_owner_row.py b/tests/gateway/test_turn_runner_owner_row.py
+index 240d024ea9..85e2481247 100644
+--- a/tests/gateway/test_turn_runner_owner_row.py
++++ b/tests/gateway/test_turn_runner_owner_row.py
+@@ -1,4 +1,4 @@
+-"""The turn runner reads the owner's execution generation from its ``sessions`` row; a live authority session with
++"""The turn runner reads the owner's execution generation from its ``sessions`` row's runtime counters; a live authority session with
+ no row fails the turn with the ``TypeError`` reading a missing row raises."""
+ from types import SimpleNamespace
+ 
+@@ -9,7 +9,7 @@ from gateway.run_turn_runner import TurnRunner
+ 
+ 
+ def _runner(row):
+-    store = SimpleNamespace(sessions=SimpleNamespace(get=lambda sid: row))
++    store = SimpleNamespace(sessions=SimpleNamespace(runtime_counters=lambda sid: row))
+     authority = SimpleNamespace(sessions={"owner": object()}, persistence=store, runner=None, profile_id="p",
+                                 logical_owner=lambda sid: sid)
+     ctx = SimpleNamespace(source=SimpleNamespace(platform=Platform.LOCAL, chat_id="owner"), session_id="owner")
+-- 
+2.53.0
+

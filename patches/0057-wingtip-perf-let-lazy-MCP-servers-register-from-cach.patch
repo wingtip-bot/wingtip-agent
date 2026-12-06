@@ -1,0 +1,110 @@
+From 0349a4faef589f8232ee6bf5ea94710af1b4b942 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 10:20:54 -0300
+Subject: [PATCH 57/57] wingtip: perf: let lazy MCP servers register from cache
+ when the server sends no TTL
+
+``lazy: true`` registers a server's tools from the on-disk schema cache instead of
+connecting at startup; the cache entry honours a SEP-2549 ``ttlMs`` from tools/list and an
+entry without one never expires. On the mcp 2.x SDK the result models default ``ttl_ms`` to
+0 and ``cache_scope`` to "private" when the wire carries neither, so the hint reader stored
+ttl_ms=0 for every server that sent no hint (most deployed servers), and every entry was
+stale on the next read: a lazy server was connected at every startup exactly like an eager
+one, and the option did nothing.
+
+Measured (multiplexed engine, 30 served + 5 parked profiles each with one remote server,
+profile re-served after parking, fake server answering each HTTP request after 100 ms, no TTL
+hint; medians of 10 reloads): with ``lazy: true`` the re-serve still made 6 requests to the
+server and took 0.99 s (identical to eager); with the fix it makes none and takes 0.37 s,
+cgroup CPU of the serve 0.51 -> 0.30 s. The server is connected on the first tool call
+instead (that turn +0.3 s here), so an agent that does not use the tool in a load pays nothing.
+
+Only hints present in the result's model_fields_set are recorded (plain objects without
+pydantic bookkeeping keep the previous read). An explicit ttlMs 0 from a server is still
+honoured as immediately stale.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/tools/test_mcp_schema_cache_ttl.py | 49 ++++++++++++++++++++++++
+ tools/mcp_tool.py                        |  7 ++++
+ 2 files changed, 56 insertions(+)
+
+diff --git a/tests/tools/test_mcp_schema_cache_ttl.py b/tests/tools/test_mcp_schema_cache_ttl.py
+index b119833604..310477dcf8 100644
+--- a/tests/tools/test_mcp_schema_cache_ttl.py
++++ b/tests/tools/test_mcp_schema_cache_ttl.py
+@@ -49,3 +49,52 @@ def test_cache_scope_round_trips():
+         "srv", "fp", tools=[{"name": "t"}], ttl_ms=60_000, cache_scope="private"
+     )
+     assert sc.get_cached_entry("srv", "fp")["cache_scope"] == "private"
++
++
++# ---------------------------------------------------------------------------
++# Only hints the server actually sent reach the cache (mcp 2.x model defaults)
++# ---------------------------------------------------------------------------
++
++
++def _hints_from(page) -> dict:
++    import asyncio
++    from unittest.mock import AsyncMock
++
++    from tools.mcp_tool import _paginate_full_list
++
++    meta: dict = {}
++    asyncio.run(_paginate_full_list(AsyncMock(return_value=page), "tools", "srv", cache_meta_out=meta))
++    return meta
++
++
++def test_absent_wire_hints_are_not_recorded_as_zero_ttl():
++    types = pytest.importorskip("mcp.types")
++    page = types.ListToolsResult.model_validate({"tools": []})
++    if getattr(page, "ttl_ms", None) is None:
++        pytest.skip("mcp SDK without SEP-2549 result fields")
++    # The model fills ttl_ms=0 / cache_scope="private" for a server that sent neither.
++    assert _hints_from(page) == {}
++
++
++def test_sent_wire_hints_are_recorded():
++    types = pytest.importorskip("mcp.types")
++    page = types.ListToolsResult.model_validate({"tools": [], "ttlMs": 0, "cacheScope": "public"})
++    if getattr(page, "ttl_ms", None) is None:
++        pytest.skip("mcp SDK without SEP-2549 result fields")
++    assert _hints_from(page) == {"ttl_ms": 0, "cache_scope": "public"}  # an explicit 0 still means stale
++
++
++def test_plain_objects_keep_their_hints():
++    from types import SimpleNamespace
++
++    assert _hints_from(SimpleNamespace(tools=[], ttlMs=5_000)) == {"ttl_ms": 5_000}
++
++
++def test_lazy_entry_from_a_hintless_server_is_served(tmp_path):
++    """End to end over the write path: the entry a hintless server produces stays a cache hit."""
++    types = pytest.importorskip("mcp.types")
++    page = types.ListToolsResult.model_validate({"tools": []})
++    meta = _hints_from(page)
++    sc.write_cache_entry("srv", "fp", tools=[{"name": "t"}], ttl_ms=meta.get("ttl_ms"),
++                         cache_scope=meta.get("cache_scope"))
++    assert sc.get_cached_entry("srv", "fp") is not None
+diff --git a/tools/mcp_tool.py b/tools/mcp_tool.py
+index e7e0634b63..953a9c550c 100644
+--- a/tools/mcp_tool.py
++++ b/tools/mcp_tool.py
+@@ -377,7 +377,14 @@ async def _paginate_full_list(list_method, items_attr: str, server_name: str,
+             else:
+                 result = await list_method(cursor=cursor)
+         if cache_meta_out is not None and not items:
++            # Only hints the server sent: mcp 2.x result models default ttl_ms to 0 ("immediately
++            # stale") and cache_scope to "private" when the wire carries neither, and a 0 TTL
++            # written for a server that never sent one made every ``lazy: true`` registration a
++            # cache miss — the server was connected on every startup as if it were eager.
++            sent = getattr(result, "model_fields_set", None)
+             for key, snake, camel in (("ttl_ms", "ttl_ms", "ttlMs"), ("cache_scope", "cache_scope", "cacheScope")):
++                if isinstance(sent, (set, frozenset)) and snake not in sent and camel not in sent:
++                    continue
+                 hint = mcp_field(result, snake, camel)
+                 if hint is not None:
+                     cache_meta_out[key] = hint
+-- 
+2.53.0
+

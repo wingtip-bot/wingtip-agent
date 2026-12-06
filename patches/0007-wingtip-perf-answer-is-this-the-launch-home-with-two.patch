@@ -1,7 +1,7 @@
 From 7b97e61624b5495e083285ab6d4b06aa076ebb2c Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 21:45:45 -0300
-Subject: [PATCH 07/38] wingtip: perf: answer "is this the launch home?" with
+Subject: [PATCH 07/57] wingtip: perf: answer "is this the launch home?" with
  two stats, not two realpaths
 
 secret_scope._is_process_home and environments.local._is_routed_home
@@ -37,7 +37,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  4 files changed, 39 insertions(+), 10 deletions(-)
 
 diff --git a/agent/secret_scope.py b/agent/secret_scope.py
-index 5e8f7fa9414..25426572358 100644
+index 5e8f7fa941..2542657235 100644
 --- a/agent/secret_scope.py
 +++ b/agent/secret_scope.py
 @@ -519,11 +519,8 @@ def _is_process_home(hermes_home: Path) -> bool:
@@ -55,7 +55,7 @@ index 5e8f7fa9414..25426572358 100644
  
  def refresh_installed_secret_scope(hermes_home: Path) -> bool:
 diff --git a/hermes_constants.py b/hermes_constants.py
-index d24c7ce422a..b32159b1ecf 100644
+index d24c7ce422..b32159b1ec 100644
 --- a/hermes_constants.py
 +++ b/hermes_constants.py
 @@ -299,6 +299,25 @@ def get_routing_process_hermes_home() -> Path:
@@ -85,7 +85,7 @@ index d24c7ce422a..b32159b1ecf 100644
  # managed Node): re-downloadable on demand and routinely tens to hundreds of GB. Shared by
  # ``hermes backup`` (excludes them) and ``profile create --clone-all`` (skips them from the
 diff --git a/tests/agent/test_serves_routed_profile_pin.py b/tests/agent/test_serves_routed_profile_pin.py
-index 58c2cd8b53d..96b36cf071b 100644
+index 58c2cd8b53..96b36cf071 100644
 --- a/tests/agent/test_serves_routed_profile_pin.py
 +++ b/tests/agent/test_serves_routed_profile_pin.py
 @@ -80,3 +80,19 @@ def test_unpinned_or_cleared_pin_keeps_hermes_home_semantics(homes, monkeypatch,
@@ -109,7 +109,7 @@ index 58c2cd8b53d..96b36cf071b 100644
 +    assert routed(link) is True
 +    assert routed(tmp_path / "not-created-yet") is True
 diff --git a/tools/environments/local.py b/tools/environments/local.py
-index 259065c04d9..c906ed271e0 100644
+index 259065c04d..c906ed271e 100644
 --- a/tools/environments/local.py
 +++ b/tools/environments/local.py
 @@ -567,11 +567,8 @@ def _is_routed_home(target_home: str | Path) -> bool:

@@ -1,7 +1,7 @@
 From 5a72e8c42269289e5903e561e6d05aeeb633fb2a Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 21:47:34 -0300
-Subject: [PATCH 11/38] wingtip: perf: skip the room scan for a profile that
+Subject: [PATCH 11/57] wingtip: perf: skip the room scan for a profile that
  owns no hosted room
 
 Every served profile runs a hosted-room supervisor that asks
@@ -26,7 +26,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 30 insertions(+)
 
 diff --git a/gateway/session_hosted_service.py b/gateway/session_hosted_service.py
-index bbc6d3ef382..254f9c680b5 100644
+index bbc6d3ef38..254f9c680b 100644
 --- a/gateway/session_hosted_service.py
 +++ b/gateway/session_hosted_service.py
 @@ -148,6 +148,9 @@ class CanonicalHostedRoomService(HostedControls, HostedRoomService):
@@ -40,7 +40,7 @@ index bbc6d3ef382..254f9c680b5 100644
  
      def _turn_lock(self, profile):
 diff --git a/tests/gateway/test_session_hosted_service.py b/tests/gateway/test_session_hosted_service.py
-index 846cc0661a2..3284fad4f44 100644
+index 846cc0661a..3284fad4f4 100644
 --- a/tests/gateway/test_session_hosted_service.py
 +++ b/tests/gateway/test_session_hosted_service.py
 @@ -168,3 +168,30 @@ def test_rejected_create_never_leaves_owner_only_reservation(tmp_path, monkeypat

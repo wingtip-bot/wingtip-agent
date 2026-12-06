@@ -1,7 +1,7 @@
 From 2c96caa755fa2709edab9dbe0cb5002d1f525394 Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 16:41:05 -0300
-Subject: [PATCH 35/38] wingtip: perf: cap the tool-definitions memo per
+Subject: [PATCH 35/57] wingtip: perf: cap the tool-definitions memo per
  profile, not per process
 
 get_tool_definitions() memoizes its result under a key that includes
@@ -26,7 +26,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 65 insertions(+), 10 deletions(-)
 
 diff --git a/model_tools.py b/model_tools.py
-index c13b70fe4a5..acc8c10dc22 100644
+index c13b70fe4a..acc8c10dc2 100644
 --- a/model_tools.py
 +++ b/model_tools.py
 @@ -198,13 +198,17 @@ _LEGACY_TOOLSET_MAP = {
@@ -101,7 +101,7 @@ index c13b70fe4a5..acc8c10dc22 100644
      )
  
 diff --git a/tests/test_get_tool_definitions_cache_isolation.py b/tests/test_get_tool_definitions_cache_isolation.py
-index 893a0844e4b..bc7340660ba 100644
+index 893a0844e4..bc7340660b 100644
 --- a/tests/test_get_tool_definitions_cache_isolation.py
 +++ b/tests/test_get_tool_definitions_cache_isolation.py
 @@ -89,7 +89,8 @@ class TestQuietModeCacheIsolation:

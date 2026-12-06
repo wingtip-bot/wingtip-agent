@@ -1,8 +1,8 @@
-From 0f30988f2b28fe4162461f7815f4caff12c9fb13 Mon Sep 17 00:00:00 2001
+From fe9d3409c318c5ed2240c5bfdc130bf40c0e8f82 Mon Sep 17 00:00:00 2001
 From: Hayden <huiyuen@gmail.com>
 Date: Tue, 1 Dec 2026 08:45:30 +0800
-Subject: [PATCH] fix(whatsapp): connect with the newest WhatsApp Web build any
- source reports
+Subject: [PATCH 41/57] fix(whatsapp): connect with the newest WhatsApp Web
+ build any source reports
 
 fetchLatestBaileysVersion() reads a JSON file in the Baileys repo that is
 only bumped by a commit; it last changed on 2026-07-26 and still answers

@@ -1,0 +1,108 @@
+From 39ed60c85c12bbfd4b602235c1da1bd0af70e4fe Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 09:09:31 -0300
+Subject: [PATCH 43/57] wingtip: perf: restore an API admission's session
+ binding once, not twice in one step
+
+_admit_api_payload ran bind_api_steps, which ends with restore_api_session, and then
+check_api_turn, which starts with restore_api_session for the same session. Both run in
+the same synchronous stretch of the admission generator on the owner loop (no await
+between them), so the second call re-read the binding receipt, the session row and the
+lineage the first had just read and checked: three SQLite statements per API turn on the
+event loop, where every statement also costs a GIL hand-off to and from SQLite.
+
+check_api_turn takes restored=True from that one caller and skips its restore; the
+admission still refuses exactly what the first restore refuses. The drain's and the
+executor's check_api_turn, which run later (after awaits), keep restoring.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gateway/session_api_turn.py                   |  9 ++--
+ .../test_api_admission_restore_once.py        | 47 +++++++++++++++++++
+ 2 files changed, 53 insertions(+), 3 deletions(-)
+ create mode 100644 tests/gateway/test_api_admission_restore_once.py
+
+diff --git a/gateway/session_api_turn.py b/gateway/session_api_turn.py
+index d5c90d22f1..c6ffdf0beb 100644
+--- a/gateway/session_api_turn.py
++++ b/gateway/session_api_turn.py
+@@ -46,9 +46,12 @@ def api_settings(authority, ref):
+     return json.loads(saved) if saved else {}
+ 
+ 
+-def check_api_turn(authority, ref, payload):
++def check_api_turn(authority, ref, payload, *, restored=False):
++    """Refuse an API turn this owner cannot run now. *restored*: the caller has just run
++    ``restore_api_session`` for *ref* in this same step (``bind_api_steps`` ends with it), so the
++    binding is not read and checked a second time."""
+     live = authority.sessions[ref.session_id]
+-    if live.source.platform == Platform.API_SERVER:
++    if live.source.platform == Platform.API_SERVER and not restored:
+         restore_api_session(authority, ref.session_id)
+     adapter = authority.runner._adapter_for_source(live.source)
+     if adapter is None or getattr(adapter, 'gateway_runner', None) is not authority.runner:
+@@ -227,7 +230,7 @@ def _admit_api_payload(authority, adapter, sid, request_id, payload, settings, d
+         return authority, SessionRef(authority.profile_id, sid), admission_row(row)
+     ref = yield from bind_api_steps(authority, sid, hosted_dispatch=kwargs.get("room_dispatch"), declared_key=declared_key,
+                                     caller_key=kwargs.get('gateway_session_key'), walked_from=kwargs.get('walked_from'))
+-    check_api_turn(authority, ref, payload)
++    check_api_turn(authority, ref, payload, restored=True)
+     # In the admission's own off-loop transaction: one target per request id (an Idempotency-Key; a
+     # deleted session's tombstone still spends a client key), and the session's settings for its later
+     # payload-less (internal) turns, committed with the admitted turn rather than by the drain (N50).
+diff --git a/tests/gateway/test_api_admission_restore_once.py b/tests/gateway/test_api_admission_restore_once.py
+new file mode 100644
+index 0000000000..2679dc06f5
+--- /dev/null
++++ b/tests/gateway/test_api_admission_restore_once.py
+@@ -0,0 +1,47 @@
++"""An API admission restores its session's binding once: ``bind_api_steps`` ends with
++``restore_api_session`` and the admission's own ``check_api_turn`` does not repeat it in the same step.
++The drain's and the executor's checks, which run later, still restore."""
++from gateway import session_api, session_api_turn
++from gateway.session_api_turn import admit_api_turn, check_api_turn
++
++
++def _count_restores(monkeypatch):
++    calls = []
++    real = session_api.restore_api_session
++
++    def counted(authority, session_id):
++        calls.append(session_id)
++        return real(authority, session_id)
++
++    monkeypatch.setattr(session_api, 'restore_api_session', counted)
++    monkeypatch.setattr(session_api_turn, 'restore_api_session', counted)
++    return calls
++
++
++def test_admission_restores_the_binding_once(api, owner, monkeypatch):
++    calls = _count_restores(monkeypatch)
++    _, ref, row = admit_api_turn(api, session_id='once', request_id='r1', user_message='hello',
++                                 conversation_history=[])
++    assert calls == ['once']
++    assert row['status'] == 'queued'
++    # A later check (the drain's, the executor's) restores again.
++    calls.clear()
++    check_api_turn(owner, ref, row['payload'])
++    assert calls == ['once']
++
++
++def test_admission_still_refuses_a_conflicting_binding(api, owner, monkeypatch):
++    """The one restore that remains is the one that checks the binding the write just made."""
++    from persistence.core.errors import AuthorityRefusal
++    admit_api_turn(api, session_id='taken', request_id='r1', user_message='hello', conversation_history=[])
++
++    def refuse(authority, session_id):
++        raise AuthorityRefusal('admission_conflict')
++
++    monkeypatch.setattr(session_api, 'restore_api_session', refuse)
++    try:
++        admit_api_turn(api, session_id='taken', request_id='r2', user_message='again', conversation_history=[])
++    except AuthorityRefusal as exc:
++        assert exc.reason == 'admission_conflict'
++    else:
++        raise AssertionError('admission was not refused')
+-- 
+2.53.0
+

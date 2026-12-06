@@ -1,0 +1,449 @@
+From b7feb678413a8980f7fbbe11b7cd03bc06cda932 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 09:16:36 -0300
+Subject: [PATCH 52/57] wingtip: perf: skip a Telegram setWebhook/setMyCommands
+ this process already made
+
+Every connect of a Telegram bot re-registered its webhook (setWebhook) and its command menu
+(setMyCommands in three scopes) even when nothing had changed. A profile multiplexer parks an
+idle profile and serves it again on its next update, so each load of a webhook bot paid five
+Bot API round trips, and setWebhook runs inside PTB's webhook bootstrap before the listener
+binds: it delayed the first reply of every load by one round trip to api.telegram.org.
+
+Measured (connect + post-connect housekeeping of one webhook bot, re-connected in the same
+process, fake Bot API with 100 ms round trips, 1.5 CPU): 71 -> 54 ms CPU per load, connect
+0.31 -> 0.20 s, Bot API calls 5 -> 1 (getMe only, which PTB's initialize needs).
+
+telegram_bot_state remembers, per bot (hash of the token) and slot (webhook, each command scope,
+each lazily registered forum chat), a fingerprint of what Telegram accepted and when. A call is
+skipped only when the fingerprint matches and the entry is younger than an hour, so a change made
+outside this process (BotFather, another host using the token) is overwritten within an hour as
+before. Entries are written only after Telegram accepted the call; a failure, a URL/secret/
+allowed_updates/menu/language change, drop_pending_updates, deleteWebhook and polling all lead to
+the call being made again. The webhook skip lives in a PTB Updater subclass that
+TelegramApplication installs (PTB has no public hook between its webhook server start and the
+setWebhook bootstrap); if a PTB release changes the private _bootstrap signature it never skips.
+Two profiles can never run the same token at once (platform lock), so a token-keyed entry cannot
+leak between profiles; it holds only digests.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/telegram/adapter.py         |  14 ++
+ .../platforms/telegram/telegram_bot_state.py  |  83 +++++++++
+ .../platforms/telegram/update_admission.py    |  39 +++-
+ tests/conftest.py                             |  10 ++
+ .../telegram/test_telegram_bot_state.py       | 170 ++++++++++++++++++
+ 5 files changed, 315 insertions(+), 1 deletion(-)
+ create mode 100644 plugins/platforms/telegram/telegram_bot_state.py
+ create mode 100644 tests/plugins/platforms/telegram/test_telegram_bot_state.py
+
+diff --git a/plugins/platforms/telegram/adapter.py b/plugins/platforms/telegram/adapter.py
+index e3909b9483..e55067f352 100644
+--- a/plugins/platforms/telegram/adapter.py
++++ b/plugins/platforms/telegram/adapter.py
+@@ -214,6 +214,7 @@ from plugins.platforms.telegram.telegram_clarify_multi import handle_multi_token
+ from plugins.platforms.telegram.telegram_topic_transfer import TopicTransferFn, apply_root_dm_topic_transfer
+ from gateway.approval_actor import picker_refusal, update_prompt_refusal
+ from plugins.platforms.telegram.callback_answer import TOAST_LIMIT as _TOAST_LIMIT, answer_callback, answer_or_note, refuse_tap
++from plugins.platforms.telegram import telegram_bot_state as bot_state
+ from plugins.platforms.telegram.telegram_network import (
+     SEED_FALLBACK_IPS, TelegramFallbackTransport, bot_api_urls, build_ptb_requests, discover_fallback_ips,
+     parse_fallback_ip_env, proxy_target_hosts, telegram_verify)
+@@ -1755,6 +1756,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
+         delete_webhook = getattr(self._bot, "delete_webhook", None)
+         if not callable(delete_webhook):
+             return True
++        # Before the call: a delete that fails half-way leaves the server state unknown.
++        bot_state.forget(self.config.token, [bot_state.WEBHOOK])
+         try:
+             # Same shielded-cancellation class as initialize/start_polling: never let it pin connect.
+             await _await_with_thread_deadline(delete_webhook(drop_pending_updates=False), timeout=_UPDATER_START_TIMEOUT)
+@@ -2513,8 +2516,14 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
+             self._command_menu_fingerprint = fingerprint
+         for scope_cls in (BotCommandScopeDefault, BotCommandScopeAllPrivateChats, BotCommandScopeAllGroupChats):
+             scope_name = getattr(scope_cls, "__name__", str(scope_cls))
++            # A re-connect in this process (a re-served profile) skips a scope Telegram already has.
++            slot = f"commands:{scope_name}"
++            if bot_state.is_current(self.config.token, slot, fingerprint):
++                logger.debug("[%s] set_my_commands skipped for scope %s (unchanged)", self.name, scope_name)
++                continue
+             try:
+                 await self._bot.set_my_commands(bot_commands, scope=scope_cls())
++                bot_state.remember(self.config.token, slot, fingerprint)
+                 logger.info("[%s] set_my_commands OK for scope %s (%d cmds)", self.name, scope_name, len(bot_commands))
+             except Exception as scope_err:
+                 logger.warning("[%s] set_my_commands FAILED for scope %s: %s", self.name, scope_name, scope_err)
+@@ -5823,8 +5832,13 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
+                 from hermes_cli.commands_platforms import telegram_menu_commands, telegram_menu_max_commands
+                 menu_commands, _ = await asyncio.to_thread(
+                     telegram_menu_commands, max_commands=telegram_menu_max_commands())
++                slot, fingerprint = f"commands:chat:{chat_id}", self._menu_fingerprint(menu_commands)
++                if bot_state.is_current(self.config.token, slot, fingerprint):
++                    self._forum_command_registered.add(chat_id)  # pushed by an earlier connect of this bot
++                    return
+                 bot_commands = self._bot_commands(menu_commands)
+                 await self._bot.set_my_commands(bot_commands, scope=BotCommandScopeChat(chat_id=chat_id))
++                bot_state.remember(self.config.token, slot, fingerprint)
+                 self._forum_command_registered.add(chat_id)
+                 logger.info("[%s] Lazy-registered %d commands for forum chat %s", self.name, len(bot_commands), chat_id)
+             except Exception as e:
+diff --git a/plugins/platforms/telegram/telegram_bot_state.py b/plugins/platforms/telegram/telegram_bot_state.py
+new file mode 100644
+index 0000000000..9f5c5b2c4e
+--- /dev/null
++++ b/plugins/platforms/telegram/telegram_bot_state.py
+@@ -0,0 +1,83 @@
++"""Bot API state this process already pushed, so a re-connect of the same bot skips unchanged calls.
++
++Every connect re-registered the webhook (``setWebhook``) and the command menu (``setMyCommands`` in
++three scopes) even when nothing changed. A gateway that connects the same bot again in one process —
++a profile multiplexer parking and re-serving an idle profile, an adapter rebuild after a network
++error — paid those round trips each time, and ``setWebhook`` sits before the webhook listener binds,
++so it delayed the first reply of every load.
++
++Entries are keyed by a hash of the bot token (a bot is a token; two profiles can never run the same
++token at once, ``_acquire_platform_lock``) plus a slot (``webhook``, ``commands:<scope>``) and hold a
++fingerprint of what Telegram was told, with the time it was told. A call is skipped only when the
++fingerprint matches and the entry is younger than ``STATE_TTL_SECONDS``: past that the state is pushed
++again, which bounds how long a change made outside this process (BotFather, another host using the
++token) can go unnoticed. Entries are written only after Telegram accepted the call, and anything that
++removes the state (``deleteWebhook``, polling) forgets the entry first.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import threading
++import time
++from typing import Any, Iterable, Optional
++
++# How long a pushed state is trusted before the next connect pushes it again.
++STATE_TTL_SECONDS = 3600.0
++
++WEBHOOK = "webhook"
++
++_lock = threading.Lock()
++_pushed: dict[tuple[str, str], tuple[str, float]] = {}
++
++
++def _bot_key(token: Optional[str]) -> str:
++    return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
++
++
++def fingerprint(*parts: Any) -> str:
++    """Stable digest of JSON-able parts (non-JSON values by ``repr``)."""
++    payload = json.dumps(parts, sort_keys=True, default=repr, separators=(",", ":"))
++    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
++
++
++def is_current(token: Optional[str], slot: str, digest: str) -> bool:
++    """Whether Telegram was told exactly ``digest`` for this bot and slot within the TTL."""
++    if not token:
++        return False
++    with _lock:
++        entry = _pushed.get((_bot_key(token), slot))
++    return entry is not None and entry[0] == digest and time.monotonic() - entry[1] < STATE_TTL_SECONDS
++
++
++def remember(token: Optional[str], slot: str, digest: str) -> None:
++    """Record that Telegram accepted ``digest`` for this bot and slot."""
++    if token:
++        with _lock:
++            _pushed[(_bot_key(token), slot)] = (digest, time.monotonic())
++
++
++def forget(token: Optional[str], slots: Optional[Iterable[str]] = None) -> None:
++    """Drop this bot's entries (all, or only ``slots``): its next connect pushes them again."""
++    key = _bot_key(token)
++    with _lock:
++        if slots is None:
++            for k in [k for k in _pushed if k[0] == key]:
++                del _pushed[k]
++        else:
++            for slot in slots:
++                _pushed.pop((key, slot), None)
++
++
++def webhook_fingerprint(*, url: str, secret_token: Optional[str], allowed_updates: Any, max_connections: Any,
++                        ip_address: Any, cert: Optional[bytes]) -> str:
++    cert_digest = hashlib.sha256(cert).hexdigest() if cert else None
++    return fingerprint(url, secret_token, list(allowed_updates) if allowed_updates is not None else None,
++                       max_connections, ip_address, cert_digest)
++
++
++def reset() -> None:
++    """Forget everything (tests)."""
++    with _lock:
++        _pushed.clear()
+diff --git a/plugins/platforms/telegram/update_admission.py b/plugins/platforms/telegram/update_admission.py
+index fa91082517..540a0c8cca 100644
+--- a/plugins/platforms/telegram/update_admission.py
++++ b/plugins/platforms/telegram/update_admission.py
+@@ -9,6 +9,7 @@ No cross-process coordination or exactly-once effects are promised.
+ """
+ 
+ import asyncio
++import inspect
+ import json
+ import logging
+ import time
+@@ -17,10 +18,11 @@ from dataclasses import dataclass
+ from functools import wraps
+ 
+ from telegram import Update
+-from telegram.ext import Application, ApplicationHandlerStop, ConversationHandler, SimpleUpdateProcessor
++from telegram.ext import Application, ApplicationHandlerStop, ConversationHandler, SimpleUpdateProcessor, Updater
+ 
+ from gateway.platforms._shared import coerce_port
+ from gateway.platforms.helpers import bounded_put
++from plugins.platforms.telegram import telegram_bot_state as bot_state
+ from utils import atomic_json_write
+ 
+ logger = logging.getLogger(__name__)
+@@ -231,10 +233,45 @@ def build_update_processor(adapter) -> PerChatUpdateProcessor:
+     return PerChatUpdateProcessor(limit, adopt=adapter._admit_topic_follow)
+ 
+ 
++class StateAwareUpdater(Updater):
++    """PTB ``Updater`` whose webhook bootstrap skips a ``setWebhook`` this process already made for
++    the same bot with the same URL, secret and options (``drop_pending_updates`` always calls)."""
++
++    __slots__ = ()
++
++    async def _bootstrap(self, *args, **kwargs):
++        try:
++            bound = inspect.signature(Updater._bootstrap).bind(self, *args, **kwargs)
++        except TypeError:  # a PTB release changed the private signature: never skip
++            return await super()._bootstrap(*args, **kwargs)
++        bound.apply_defaults()
++        params = bound.arguments
++        token = getattr(self.bot, "token", None)
++        url = params.get("webhook_url")
++        if not url:  # polling: PTB deletes the webhook
++            bot_state.forget(token, [bot_state.WEBHOOK])
++            return await super()._bootstrap(*args, **kwargs)
++        digest = bot_state.webhook_fingerprint(
++            url=url, secret_token=params.get("secret_token"), allowed_updates=params.get("allowed_updates"),
++            max_connections=params.get("max_connections"), ip_address=params.get("ip_address"),
++            cert=params.get("cert"))
++        if not params.get("drop_pending_updates") and bot_state.is_current(token, bot_state.WEBHOOK, digest):
++            logger.debug("Telegram webhook already registered by this process with the same settings; skipping setWebhook")
++            return None
++        bot_state.forget(token, [bot_state.WEBHOOK])
++        result = await super()._bootstrap(*args, **kwargs)
++        bot_state.remember(token, bot_state.WEBHOOK, digest)
++        return result
++
++
+ class TelegramApplication(Application):
+     __slots__ = ("_claim_completions", "_current_claim", "adapter")
+ 
+     def __init__(self, *, adapter, **kwargs):
++        updater = kwargs.get("updater")
++        if type(updater) is Updater:
++            # Skips a setWebhook this process already made for the same bot and settings (a re-serve).
++            kwargs["updater"] = StateAwareUpdater(bot=updater.bot, update_queue=updater.update_queue)
+         super().__init__(**kwargs)
+         self.adapter = adapter
+         self._claim_completions: set[asyncio.Future] = set()
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 85c5bed617..75fdccc037 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -1594,6 +1594,16 @@ def _moa_caches_isolated():
+     moa._runtime_cache.clear()
+ 
+ 
++@pytest.fixture(autouse=True)
++def _telegram_bot_state_isolated():
++    """Forget the Bot API state the Telegram adapter remembers per process (pushed webhook and
++    command menus), so one test's connect never makes the next test's connect skip a call."""
++    yield
++    mod = sys.modules.get("plugins.platforms.telegram.telegram_bot_state")
++    if mod is not None:
++        mod.reset()
++
++
+ # ── Real-home tripwire (universal read/write guard) ──────────────────────────
+ # The hermetic sandbox redirects get_hermes_home(), but TWO escape classes
+ # remain: (a) code hardcoding Path.home()/".hermes" (the exact restatement
+diff --git a/tests/plugins/platforms/telegram/test_telegram_bot_state.py b/tests/plugins/platforms/telegram/test_telegram_bot_state.py
+new file mode 100644
+index 0000000000..176e1bbd10
+--- /dev/null
++++ b/tests/plugins/platforms/telegram/test_telegram_bot_state.py
+@@ -0,0 +1,170 @@
++"""A re-connect of the same bot in one process skips Bot API calls whose state Telegram already has.
++
++Real PTB ``TelegramApplication`` + ``Updater.start_webhook`` against the local Bot API stand-in for the
++webhook; a mocked bot for the command menu. Anything that changes (URL, secret, menu, language), a
++failure, ``drop_pending_updates``, a webhook delete, polling or the TTL makes the next connect call again.
++"""
++
++import asyncio
++import socket
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, MagicMock, patch
++
++import pytest
++
++pytest.importorskip("telegram.ext")
++pytest.importorskip("tornado")
++
++from telegram.ext import Application
++
++from gateway.config import Platform, PlatformConfig
++from plugins.platforms.telegram import telegram_bot_state as bot_state
++from plugins.platforms.telegram.adapter import TelegramAdapter
++from plugins.platforms.telegram.update_admission import StateAwareUpdater, TelegramApplication
++from tests.fakes.platforms.telegram_standin import TelegramStandin
++
++pytestmark = pytest.mark.platforms("posix")
++
++
++def _free_port() -> int:
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        return s.getsockname()[1]
++
++
++@pytest.fixture
++def standin():
++    s = TelegramStandin().start()
++    s._m_setWebhook = lambda p: True  # the stand-in has no setWebhook
++    yield s
++    s.stop()
++
++
++async def _serve_webhook_once(standin, monkeypatch, *, url="https://example.test/telegram", secret="s3cret",
++                              is_reconnect=True, drop_pending=False):
++    """One connect's webhook start on a fresh TelegramApplication (as a re-served profile builds)."""
++    monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", secret)
++    monkeypatch.setenv("TELEGRAM_WEBHOOK_PORT", str(_free_port()))
++    monkeypatch.setenv("TELEGRAM_WEBHOOK_HOST", "127.0.0.1")
++    adapter = TelegramAdapter(PlatformConfig(enabled=True, token=standin.token))
++    adapter._drop_pending_on_cold_boot = drop_pending
++    app = (Application.builder().token(standin.token).base_url(standin.api_base).base_file_url(standin.file_base)
++           .application_class(TelegramApplication, {"adapter": adapter}).build())
++    assert isinstance(app.updater, StateAwareUpdater)
++    adapter._app = app
++    try:
++        await app.initialize()
++        await adapter._start_webhook_mode(url, is_reconnect=is_reconnect)
++        assert app.updater.running
++    finally:
++        if app.updater.running:
++            await app.updater.stop()
++        await app.shutdown()
++    return adapter
++
++
++@pytest.mark.asyncio
++async def test_reconnect_skips_unchanged_set_webhook(standin, monkeypatch):
++    await _serve_webhook_once(standin, monkeypatch)
++    await _serve_webhook_once(standin, monkeypatch)
++    assert len(standin.calls_of("setWebhook")) == 1
++
++
++@pytest.mark.asyncio
++async def test_changed_url_or_secret_sets_webhook_again(standin, monkeypatch):
++    await _serve_webhook_once(standin, monkeypatch)
++    await _serve_webhook_once(standin, monkeypatch, url="https://example.test/other")
++    await _serve_webhook_once(standin, monkeypatch, url="https://example.test/other", secret="rotated")
++    assert len(standin.calls_of("setWebhook")) == 3
++
++
++@pytest.mark.asyncio
++async def test_drop_pending_updates_always_calls(standin, monkeypatch):
++    await _serve_webhook_once(standin, monkeypatch)
++    await _serve_webhook_once(standin, monkeypatch, is_reconnect=False, drop_pending=True)
++    assert len(standin.calls_of("setWebhook")) == 2
++
++
++@pytest.mark.asyncio
++async def test_failed_set_webhook_is_not_remembered(standin, monkeypatch):
++    standin.fail("setWebhook", {"ok": False, "error_code": 502, "description": "Bad Gateway"}, status=502)
++    await _serve_webhook_once(standin, monkeypatch)  # bootstrap retries once and succeeds
++    await _serve_webhook_once(standin, monkeypatch)
++    assert [c.faulted for c in standin.calls_of("setWebhook")] == [True, False]
++
++
++@pytest.mark.asyncio
++async def test_webhook_delete_and_ttl_force_a_new_set(standin, monkeypatch):
++    adapter = await _serve_webhook_once(standin, monkeypatch)
++    adapter._bot = SimpleNamespace(delete_webhook=AsyncMock())
++    assert await adapter._delete_webhook_best_effort()
++    await _serve_webhook_once(standin, monkeypatch)
++    assert len(standin.calls_of("setWebhook")) == 2
++    monkeypatch.setattr(bot_state, "STATE_TTL_SECONDS", 0.0)
++    await _serve_webhook_once(standin, monkeypatch)
++    assert len(standin.calls_of("setWebhook")) == 3
++
++
++@pytest.mark.asyncio
++async def test_polling_bootstrap_forgets_the_webhook():
++    token = "42:abc"
++    digest = bot_state.webhook_fingerprint(url="https://x", secret_token="s", allowed_updates=None,
++                                           max_connections=40, ip_address=None, cert=None)
++    bot_state.remember(token, bot_state.WEBHOOK, digest)
++    updater = StateAwareUpdater(bot=SimpleNamespace(token=token, delete_webhook=AsyncMock()),
++                                update_queue=asyncio.Queue())
++    await updater._bootstrap(0, drop_pending_updates=False, webhook_url="", allowed_updates=None)
++    updater.bot.delete_webhook.assert_awaited_once()
++    assert not bot_state.is_current(token, bot_state.WEBHOOK, digest)
++
++
++def _menu_adapter(token="111:menu"):
++    adapter = object.__new__(TelegramAdapter)
++    adapter.platform = Platform.TELEGRAM
++    adapter.config = PlatformConfig(enabled=True, token=token, extra={})
++    adapter._bot = MagicMock()
++    adapter._bot.set_my_commands = AsyncMock()
++    adapter._forum_command_registered = set()
++    adapter._forum_lock = asyncio.Lock()
++    return adapter
++
++
++async def _register_menu(adapter, commands=(("help", "Show help"),), language="en"):
++    with patch("hermes_cli.commands_platforms.telegram_menu_commands", lambda *, max_commands: (list(commands), 0)), \
++            patch("hermes_cli.commands_platforms.telegram_menu_max_commands", lambda: 60), \
++            patch("plugins.platforms.telegram.adapter.get_language", lambda: language):
++        await adapter._register_command_menu()
++    return adapter._bot.set_my_commands.await_count
++
++
++@pytest.mark.asyncio
++async def test_command_menu_pushed_once_per_scope_until_it_changes():
++    assert await _register_menu(_menu_adapter()) == 3  # Default, AllPrivateChats, AllGroupChats
++    assert await _register_menu(_menu_adapter()) == 0  # same bot re-connected: nothing changed
++    assert await _register_menu(_menu_adapter(), commands=(("help", "Show help"), ("new", "New"))) == 3
++    assert await _register_menu(_menu_adapter(), commands=(("help", "Show help"), ("new", "New")), language="de") == 3
++    assert await _register_menu(_menu_adapter(token="222:other")) == 3  # another bot
++
++
++@pytest.mark.asyncio
++async def test_command_menu_failed_scope_is_retried_and_ttl_repushes(monkeypatch):
++    adapter = _menu_adapter()
++    adapter._bot.set_my_commands = AsyncMock(side_effect=[None, RuntimeError("flood"), None])
++    assert await _register_menu(adapter) == 3
++    retry = _menu_adapter()
++    assert await _register_menu(retry) == 1  # only the scope that failed
++    monkeypatch.setattr(bot_state, "STATE_TTL_SECONDS", 0.0)
++    assert await _register_menu(_menu_adapter()) == 3
++
++
++@pytest.mark.asyncio
++async def test_forum_chat_menu_survives_a_reconnect():
++    msg = SimpleNamespace(chat=SimpleNamespace(id=-100, is_forum=True))
++    with patch("hermes_cli.commands_platforms.telegram_menu_commands", lambda *, max_commands: ([("help", "Help")], 0)), \
++            patch("hermes_cli.commands_platforms.telegram_menu_max_commands", lambda: 60):
++        first, second = _menu_adapter(), _menu_adapter()
++        await first._ensure_forum_commands(msg)
++        await second._ensure_forum_commands(msg)
++    assert first._bot.set_my_commands.await_count == 1
++    assert second._bot.set_my_commands.await_count == 0
++    assert -100 in second._forum_command_registered
+-- 
+2.53.0
+

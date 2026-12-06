@@ -1,7 +1,7 @@
 From b41faa4095c124bd6f8dc34d6011f44aa11f069f Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 12:42:50 -0300
-Subject: [PATCH 18/38] wingtip: perf: resolve a profile scope's folder once
+Subject: [PATCH 18/57] wingtip: perf: resolve a profile scope's folder once
  while its path leads there
 
 ProfileScope resolves its folder when built, and persistence_assembly
@@ -37,7 +37,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 76 insertions(+), 6 deletions(-)
 
 diff --git a/persistence/core/context.py b/persistence/core/context.py
-index 6f8cc886b92..55ff432ee1d 100644
+index 6f8cc886b9..55ff432ee1 100644
 --- a/persistence/core/context.py
 +++ b/persistence/core/context.py
 @@ -6,14 +6,60 @@
@@ -125,7 +125,7 @@ index 6f8cc886b92..55ff432ee1d 100644
  
      def __eq__(self, other: object) -> bool:
 diff --git a/persistence_assembly.py b/persistence_assembly.py
-index 63f48bf7e7e..8747bc5e9e4 100644
+index 63f48bf7e7..8747bc5e9e 100644
 --- a/persistence_assembly.py
 +++ b/persistence_assembly.py
 @@ -24,6 +24,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional
@@ -146,7 +146,7 @@ index 63f48bf7e7e..8747bc5e9e4 100644
      if name is not None and name != "default" and (named_profile_home(canonical) or canonical) == canonical:
          return ProfileScope(profile_dir=canonical, name=name)
 diff --git a/tests/contracts/core/test_profile_scope_contract.py b/tests/contracts/core/test_profile_scope_contract.py
-index bf27e951611..8ca2790cbad 100644
+index bf27e95161..8ca2790cba 100644
 --- a/tests/contracts/core/test_profile_scope_contract.py
 +++ b/tests/contracts/core/test_profile_scope_contract.py
 @@ -58,6 +58,28 @@ def test_a_scope_keeps_the_folder_it_resolved_when_its_symlink_is_repointed(tmp_

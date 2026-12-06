@@ -1,0 +1,98 @@
+From aafd6502433057c4e1fabb01d5df508002e938e9 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 10:35:46 -0300
+Subject: [PATCH 51/57] wingtip: perf: read a profile's redaction policy
+ without building its terminal policy
+
+Every profile a multiplexed gateway serves (each reload of a parked agent included) sets up
+its log routing, which records the profile's redaction policy through
+redact.resolve_profile_policy: a bind_profile_scope around two reads of the profile's own
+files (HERMES_REDACT_SECRETS from .env, security.redact_secrets from config). The bind
+built the profile's whole terminal policy (its .env bytes, config.yaml, the managed
+terminal section and the cwd placeholder) that nothing in the body reads: ~17 of the
+~22 ms the probe costs, of a ~200 ms sampled reload of a parked profile.
+
+bind_profile_scope takes defer_terminal (bind_state already has it for the legacy
+setters' switch): the terminal policy is bound as a DeferredTerminalPolicy, built on its
+first read and then identical to the eager one. The redaction probe passes it; home and
+secrets are bound exactly as before. Every other caller keeps the eager bind.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ agent/redact.py                   |  4 +++-
+ agent/runtime_scope.py            |  9 ++++++---
+ tests/agent/test_runtime_scope.py | 22 ++++++++++++++++++++++
+ 3 files changed, 31 insertions(+), 4 deletions(-)
+
+diff --git a/agent/redact.py b/agent/redact.py
+index d1eac6b050..1650d6c9ad 100644
+--- a/agent/redact.py
++++ b/agent/redact.py
+@@ -97,7 +97,9 @@ def resolve_profile_policy(home) -> None:
+     from agent.runtime_scope import bind_profile_scope
+     from hermes_constants import hermes_home_key
+     try:
+-        with bind_profile_scope(home, hydrate_secrets=False):
++        # Two reads of the profile's files: its terminal policy (a .env, config and managed-scope read of
++        # its own) is built only if something here reads it.
++        with bind_profile_scope(home, hydrate_secrets=False, defer_terminal=True):
+             key = hermes_home_key()
+             from hermes_cli.config import load_config_readonly, load_env
+             note_env_policy(key, load_env().get("HERMES_REDACT_SECRETS"))
+diff --git a/agent/runtime_scope.py b/agent/runtime_scope.py
+index 475c69a9f7..bf365ab3d4 100644
+--- a/agent/runtime_scope.py
++++ b/agent/runtime_scope.py
+@@ -164,13 +164,16 @@ def _bind_whole_profile(
+ 
+ 
+ @contextmanager
+-def bind_profile_scope(home: str | Path, *, hydrate_secrets: bool = True) -> Iterator[Scope]:
++def bind_profile_scope(home: str | Path, *, hydrate_secrets: bool = True,
++                       defer_terminal: bool = False) -> Iterator[Scope]:
+     """Run a body for local profile *home*: home, secrets and terminal policy bound together.
+ 
+     The replacement for calling the legacy setters directly. A turn inside it is marked with
+-    :func:`bind_turn`. Refuses inside a hosted scope."""
++    :func:`bind_turn`. Refuses inside a hosted scope. ``defer_terminal``: the terminal policy is
++    built on its first read (``DeferredTerminalPolicy``), for a body that only reads the profile's
++    files and may never run a terminal."""
+     scope = scope_for_profile(home)
+-    with _bind_whole_profile(scope, hydrate_secrets=hydrate_secrets):
++    with _bind_whole_profile(scope, hydrate_secrets=hydrate_secrets, defer_terminal=defer_terminal):
+         yield scope
+ 
+ 
+diff --git a/tests/agent/test_runtime_scope.py b/tests/agent/test_runtime_scope.py
+index ff363c333a..7f83722648 100644
+--- a/tests/agent/test_runtime_scope.py
++++ b/tests/agent/test_runtime_scope.py
+@@ -650,3 +650,25 @@ def test_claim_fence_reads_the_claimed_admission(tmp_path):
+                                  generation=row["generation"], outcome="completed", result={})
+         assert (epoch, row["generation"]) == (2, 3)
+         assert claim_fence(row) == Fence(2, 3) == Fence(epoch, db.sessions.get(sid).runtime_generation)
++
++
++def test_a_deferred_profile_bind_builds_the_terminal_policy_on_first_read_only(two_profiles, monkeypatch):
++    """``bind_profile_scope(defer_terminal=True)`` (a body that only reads the profile's files, such as the
++    redaction-policy probe at log-routing setup) binds the same home and secrets, and builds the terminal
++    policy only if the body reads it; once read it is the policy an eager bind builds."""
++    from agent import redact
++    from tools import terminal_scope
++
++    a, _b = two_profiles
++    built = []
++    real = terminal_scope.prepare_profile_terminal_scope
++    monkeypatch.setattr(terminal_scope, "prepare_profile_terminal_scope",
++                        lambda home, **kw: built.append(Path(home)) or real(home, **kw))
++    with bind_profile_scope(a, defer_terminal=True) as scope:
++        assert current_scope() == scope == Scope("local", str(a), LOCAL_OWNER)
++        assert built == []
++        assert _state() == _expect(a, "a", "local")
++        assert built == [a]
++    redact.resolve_profile_policy(a)
++    assert built == [a], "the redaction-policy probe built a terminal policy it never reads"
++    assert hermes_home_key(a) in redact._ENV_POLICY_BY_HOME
+-- 
+2.53.0
+

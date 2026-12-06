@@ -1,7 +1,7 @@
 From c96b6e1a7fe6997bca6b9a63837352c02bcd4adc Mon Sep 17 00:00:00 2001
 From: Jackson <8697780+jackgraziano@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 17:04:00 -0300
-Subject: [PATCH 38/38] wingtip: perf: read a session handle's runtime counters
+Subject: [PATCH 38/57] wingtip: perf: read a session handle's runtime counters
  without the full row
 
 SessionAuthority._handle() builds the SessionHandle every event-stream
@@ -34,7 +34,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  6 files changed, 54 insertions(+), 2 deletions(-)
 
 diff --git a/gateway/session_authority.py b/gateway/session_authority.py
-index 68699d28367..1b086e017a4 100644
+index 68699d2836..1b086e017a 100644
 --- a/gateway/session_authority.py
 +++ b/gateway/session_authority.py
 @@ -351,7 +351,8 @@ class SessionAuthority:
@@ -48,7 +48,7 @@ index 68699d28367..1b086e017a4 100644
              raise AuthorityRefusal('not_found')
          pending = self._pending_rows(ref)
 diff --git a/persistence/conversation/sessions.py b/persistence/conversation/sessions.py
-index 5e99f38cd11..df41b89898c 100644
+index 5e99f38cd1..df41b89898 100644
 --- a/persistence/conversation/sessions.py
 +++ b/persistence/conversation/sessions.py
 @@ -78,6 +78,7 @@ __all__ = [
@@ -86,7 +86,7 @@ index 5e99f38cd11..df41b89898c 100644
          """One row with the listing facets, unprojected."""
          ...
 diff --git a/persistence/sqlite/conversation/sessions.py b/persistence/sqlite/conversation/sessions.py
-index 5f5696a2312..333aa87301a 100644
+index 5f5696a231..333aa87301 100644
 --- a/persistence/sqlite/conversation/sessions.py
 +++ b/persistence/sqlite/conversation/sessions.py
 @@ -20,7 +20,7 @@ from persistence.conversation.sessions import (
@@ -117,7 +117,7 @@ index 5f5696a2312..333aa87301a 100644
          holder = self._store.holder()
          with refusals(holder, session_id):
 diff --git a/tests/contracts/_reference/conversation/sessions_listing.py b/tests/contracts/_reference/conversation/sessions_listing.py
-index 50f3847b119..b9d65e8372d 100644
+index 50f3847b11..b9d65e8372 100644
 --- a/tests/contracts/_reference/conversation/sessions_listing.py
 +++ b/tests/contracts/_reference/conversation/sessions_listing.py
 @@ -45,6 +45,7 @@ from persistence.conversation.sessions import (
@@ -144,7 +144,7 @@ index 50f3847b119..b9d65e8372d 100644
  
      def _counted(self, scope: ProfileScope, query: SessionCountQuery) -> list[dict[str, Any]]:
 diff --git a/tests/contracts/authority/test_admission_lifecycle_contract.py b/tests/contracts/authority/test_admission_lifecycle_contract.py
-index 1a58fe4b50c..a54b24c4d1d 100644
+index 1a58fe4b50..a54b24c4d1 100644
 --- a/tests/contracts/authority/test_admission_lifecycle_contract.py
 +++ b/tests/contracts/authority/test_admission_lifecycle_contract.py
 @@ -160,6 +160,10 @@ def test_mark_unknown_fences_the_owner_and_settles_transfers_as_unknown(backend,
@@ -159,7 +159,7 @@ index 1a58fe4b50c..a54b24c4d1d 100644
      assert store.admissions.mark_unknown(epoch=epoch, admission_id=head.admission_id, generation=claimed.generation) == "unknown"
      assert store.sessions.get(SESSION).runtime_revision == revision + 1
 diff --git a/tests/contracts/conversation/test_session_reads_contract.py b/tests/contracts/conversation/test_session_reads_contract.py
-index ae9a88ec3fc..19d9c4d8c2c 100644
+index ae9a88ec3f..19d9c4d8c2 100644
 --- a/tests/contracts/conversation/test_session_reads_contract.py
 +++ b/tests/contracts/conversation/test_session_reads_contract.py
 @@ -20,6 +20,7 @@ from persistence.conversation.sessions import (

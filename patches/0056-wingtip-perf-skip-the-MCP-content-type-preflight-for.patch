@@ -1,0 +1,200 @@
+From ceece8cc33075aedf58c02cb04b40b4aa6234282 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 10:15:54 -0300
+Subject: [PATCH 56/57] wingtip: perf: skip the MCP content-type preflight for
+ a URL that already handshook
+
+Before each Streamable HTTP connect, MCPServerTask probes the URL on its own httpx client
+(a new TCP+TLS connection with a freshly built verified TLS context, then HEAD, GET on
+405/501, maybe POST) so that a URL serving a web page fails fast instead of hanging for
+connect_timeout. The probe ran on every new task, i.e. on every connect of a server: each
+time a multiplexed profile is served again after parking, and for every profile that
+configures the same remote server.
+
+Measured (connect + tools/list + shutdown of one remote server, fake server with 100 ms
+per request, plain HTTP, 1.5 CPU, median of 8): 52 -> 32 ms CPU and 0.57 -> 0.34 s per
+connect; HTTP requests 7 -> 5. Over HTTPS the probe also cost its own TLS handshake and
+verified context (~8 ms CPU each on x86), now saved too.
+
+A URL that completed an MCP initialize handshake in this process is recorded, and later
+connects to it skip the probe, whose only purpose (telling a web page from an MCP endpoint)
+that handshake already served. Any transport error on the URL forgets it, so a moved or
+broken endpoint gets the fast, specific error again on its next connect. The set holds bare
+URLs only (no headers or credentials); the existing skips (OAuth, skip_preflight, SSE,
+server_json liveness) are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../tools/test_mcp_preflight_content_type.py  | 84 +++++++++++++++++++
+ tools/mcp_tool_server_run.py                  |  6 +-
+ tools/mcp_tool_transport.py                   | 24 ++++++
+ 3 files changed, 113 insertions(+), 1 deletion(-)
+
+diff --git a/tests/tools/test_mcp_preflight_content_type.py b/tests/tools/test_mcp_preflight_content_type.py
+index 5a6d84daae..acefd8abae 100644
+--- a/tests/tools/test_mcp_preflight_content_type.py
++++ b/tests/tools/test_mcp_preflight_content_type.py
+@@ -394,3 +394,87 @@ def test_streamable_http_client_strips_credentials_on_redirect(monkeypatch):
+ 
+         asyncio.run(_drive())
+     assert "authorization" not in seen and "x-api-key" not in seen
++
++
++# ---------------------------------------------------------------------------
++# A URL that completed an MCP handshake in this process is not probed again
++# ---------------------------------------------------------------------------
++
++
++@pytest.fixture
++def _clean_proven_urls():
++    from tools import mcp_tool_transport as _transport
++    _transport._PROVEN_MCP_URLS.clear()
++    yield _transport
++    _transport._PROVEN_MCP_URLS.clear()
++
++
++def _run_until_transport(monkeypatch, url: str) -> list[str]:
++    """Run a fresh task until its transport would start; return the URLs it preflighted."""
++    import tools.mcp_tool as _mcp
++    from tools import mcp_tool_errors as _mcp_errors
++
++    preflight_calls: list[str] = []
++
++    async def _fake_preflight(self, url, **kwargs):
++        preflight_calls.append(url)
++
++    async def _fake_run_http(self, config):
++        raise asyncio.CancelledError()
++
++    monkeypatch.setattr(_mcp_errors, "_validate_remote_mcp_url", lambda n, u: None)
++    monkeypatch.setattr(_mcp.MCPServerTask, "_preflight_content_type", _fake_preflight)
++    monkeypatch.setattr(_mcp.MCPServerTask, "_run_http", _fake_run_http)
++
++    async def _inner():
++        task = _mcp.MCPServerTask("proven-test")
++        with pytest.raises(asyncio.CancelledError):
++            await task.run({"url": url})
++
++    asyncio.run(_inner())
++    return preflight_calls
++
++
++def test_handshake_marks_url_proven_and_skips_later_preflight(monkeypatch, _clean_proven_urls):
++    import tools.mcp_tool as _mcp
++
++    url = "https://mcp.example.com/mcp"
++    assert _run_until_transport(monkeypatch, url) == [url]
++
++    task = _mcp.MCPServerTask("proven-test")
++    task._config = {"url": url}
++
++    async def _negotiate(session, timeout):
++        return object()
++
++    async def _nothing():
++        return None
++
++    async def _shutdown():
++        return "shutdown"
++
++    monkeypatch.setattr(task, "_negotiate_session", _negotiate)
++    monkeypatch.setattr(task, "_discover_tools", _nothing)
++    monkeypatch.setattr(task, "_wait_for_lifecycle_event", _shutdown)
++    monkeypatch.setattr("tools.mcp_tool_events.start_refresh_task", lambda server: None)
++    asyncio.run(task._serve_session(object(), 5.0))
++    assert _clean_proven_urls._mcp_url_proven(url)
++
++    assert _run_until_transport(monkeypatch, url) == []  # a re-connect to the same URL: no probe
++    other = "https://other.example.com/mcp"
++    assert _run_until_transport(monkeypatch, other) == [other]
++
++
++def test_transport_error_forgets_proven_url(monkeypatch, _clean_proven_urls):
++    import tools.mcp_tool as _mcp
++    from tools.mcp_tool_server_run import _RetryBudget
++
++    url = "https://mcp.example.com/mcp"
++    _clean_proven_urls._note_mcp_url_proven(url)
++    task = _mcp.MCPServerTask("proven-test")
++    task._config = {"url": url}
++    task._ever_connected = True
++    task._shutdown_event.set()  # exit the ladder at once
++    assert asyncio.run(task._on_transport_error(ConnectionError("reset"), _RetryBudget())) is False
++    assert not _clean_proven_urls._mcp_url_proven(url)
++    assert _run_until_transport(monkeypatch, url) == [url]  # the next connect probes again
+diff --git a/tools/mcp_tool_server_run.py b/tools/mcp_tool_server_run.py
+index bbad78dc72..9af8bcdd9c 100644
+--- a/tools/mcp_tool_server_run.py
++++ b/tools/mcp_tool_server_run.py
+@@ -10,6 +10,7 @@ from dataclasses import dataclass
+ from typing import Optional
+ from tools.mcp_tool_common import _core, _get_lifecycle_seconds, _jittered, _resolve_tool_timeout
+ from tools import mcp_tool_errors as _errors
++from tools import mcp_tool_transport as _transport
+ from tools import mcp_tool_registration as _registration
+ from tools import mcp_tool_sampling as _sampling
+ 
+@@ -301,7 +302,8 @@ class MCPServerRunMixin:
+             from tools.mcp_liveness import liveness_for
+             if (config.get("transport") != "sse" and not config.get("skip_preflight")
+                     and liveness_for(self.name).kind != "server_json"
+-                    and not self._ready.is_set() and self._auth_type != "oauth"):
++                    and not self._ready.is_set() and self._auth_type != "oauth"
++                    and not _transport._mcp_url_proven(config.get("url"))):
+                 await self._preflight_content_type(
+                     config["url"], headers=dict(config.get("headers") or {}),
+                     ssl_verify=config.get("ssl_verify", True),
+@@ -463,6 +465,8 @@ class MCPServerRunMixin:
+         # Unwrap anyio TaskGroup wrappers: the group's str() hides the root cause.
+         root = _errors._unwrap_exception_group(exc)
+         failure_class = _errors._classify_mcp_failure(root)
++        if self._is_http():
++            _transport._forget_mcp_url((self._config or {}).get("url"))  # the next connect probes again
+         if self._is_recycled_stdio():
+             logger.warning("MCP server '%s': lazy reconnect after stdio recycle failed, marking unavailable "
+                            "while retrying: %s: %s", self.name, type(root).__name__, root)
+diff --git a/tools/mcp_tool_transport.py b/tools/mcp_tool_transport.py
+index fa0db2a7ab..ac51391a2d 100644
+--- a/tools/mcp_tool_transport.py
++++ b/tools/mcp_tool_transport.py
+@@ -29,6 +29,28 @@ _PROBE_INITIALIZE_BODY = (  # JSON-RPC ``initialize`` body for the content-type
+     '"capabilities":{},"clientInfo":{"name":"hermes-probe","version":"0.1"}}}')
+ 
+ 
++# URLs that answered an MCP handshake in this process. The content-type preflight exists only to fail
++# fast on a URL that serves a web page instead of MCP, which a completed handshake has already ruled out,
++# so a later connect to the same URL (a re-served profile, another profile with the same server) skips
++# its probe: an extra TCP+TLS connection, a verified TLS context and a HEAD round trip per connect. Any
++# transport failure on the URL forgets it, so a moved or broken endpoint gets the fast error again.
++_PROVEN_MCP_URLS: Set[str] = set()
++
++
++def _note_mcp_url_proven(url: Optional[str]) -> None:
++    if url:
++        _PROVEN_MCP_URLS.add(str(url))
++
++
++def _forget_mcp_url(url: Optional[str]) -> None:
++    if url:
++        _PROVEN_MCP_URLS.discard(str(url))
++
++
++def _mcp_url_proven(url: Optional[str]) -> bool:
++    return bool(url) and str(url) in _PROVEN_MCP_URLS
++
++
+ def _content_type_base(resp) -> str:
+     """``content-type`` header of *resp* without parameters, lowercased."""
+     return resp.headers.get("content-type", "").split(";")[0].strip().lower()
+@@ -269,6 +291,8 @@ class MCPServerTransportMixin:
+         moments later, so only keepalive/tool-call success clears the reconnect budget."""
+         self.initialize_result = await self._negotiate_session(session, connect_timeout)
+         self.session = session
++        if self._is_http():
++            _note_mcp_url_proven((self._config or {}).get("url"))
+         if mark_lifecycle:
+             self._mark_lifecycle_started()
+         await self._discover_tools()
+-- 
+2.53.0
+
