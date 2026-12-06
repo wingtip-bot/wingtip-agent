@@ -33,9 +33,10 @@ Números marcados com *(est.)* são estimativas minhas, não medições. A seç�
   por máquina de 4 vCPU. O atraso de fila até a saturação vai de segundos para menos de 50 ms. Um
   perfil parado passa a custar perto de zero, e carregar um perfil cai de 0,3 a 5 s para
   milissegundos (seção 5).
-- **Ganho em custo por mensagem: pequeno.** O LLM custa cerca de 300 vezes mais que a CPU do motor
-  por mensagem. Os ganhos que importam são latência nos picos, densidade de agentes sempre ligados,
-  isolamento por construção e tempo de partida.
+- **Custo:** a inferência é paga pelo usuário, então o motor é a principal parte do custo que cabe
+  ao Wingtip, e o loop ideal a reduz de 10 a 100 vezes. Em valor absoluto ela já é pequena por
+  mensagem. O que pesa é a capacidade reservada para picos e os agentes sempre carregados (seção
+  5.3).
 - **Recomendação:** não reescrever agora. Seguir com o Hermes, com os patches e o carregamento sob
   demanda, e com vários processos por máquina para contornar o GIL (seção 7). Rever quando o motor
   aparecer como custo ou latência relevantes em produção.
@@ -313,8 +314,14 @@ por mensagem):
 | CPU do motor por mensagem, 10% de uso (folga para pico) | ~US$ 0,000024 (2,5% do LLM) | ~US$ 0,000002 (0,2% do LLM) |
 | Agente sempre ligado (Telegram, Matrix...), por mês | ~US$ 0,10 (CPU e RAM do perfil carregado) | ~US$ 0 no motor |
 
-- **Por mensagem, o ganho é de no máximo uns 2% do custo variável**, porque o LLM domina. A
-  reescrita não se paga por aí.
+- **A inferência é paga pelo usuário**, então a comparação certa não é com o LLM, e sim com o que
+  fica para o Wingtip: o motor, os adaptadores de canal e o armazenamento. Dentro dessa parte, o
+  motor é o item que o loop ideal reduz de 10 a 100 vezes.
+- **Em valor absoluto, o motor de hoje já é barato por mensagem.** Um usuário pesado (~3.000
+  mensagens por mês) custa cerca de US$ 0,07/mês de CPU com 10% de uso médio da máquina. No loop
+  ideal *(est.)*, menos de US$ 0,01.
+- **Onde o motor de hoje pesa de verdade** é a capacidade reservada para picos (as máquinas são
+  dimensionadas pela fila em ~20 conversas por processo) e os perfis mantidos carregados.
 - **Agentes sempre ligados:** hoje cada um custa cerca de US$ 0,10/mês só no motor, contra o add-on
   de US$ 0,50. No loop ideal esse custo vai a zero no motor. O adaptador do canal continua custando:
   a ponte do WhatsApp, por exemplo, usa 56 MB por número e fica fora do loop.
