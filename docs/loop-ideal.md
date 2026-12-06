@@ -20,26 +20,27 @@ Números marcados com *(est.)* são estimativas minhas, não medições. A seç�
 
 ## 1. Resumo
 
-- **O gargalo do motor é CPU de Python serializada pelo GIL, não o LLM.** Mesmo com os patches
-  0001-0057, um turno ainda custa cerca de 0,3 s de CPU com um modelo falso, e o processo não
-  passa de pouco mais de 1 núcleo útil. A vazão satura perto de 4 turnos/s. Acima disso, cada
-  conversa a mais vira fila: com 20 simultâneas, 4,2 s dos 5,7 s de resposta são espera.
+- **O gargalo do motor é CPU de Python serializada pelo GIL, não o LLM.** Medido em 06/12/2026
+  (seção 6): com os patches 0001-0057, um processo satura em ~5,6 turnos/s usando só ~1,3 de 3
+  núcleos, a ~150 a 230 ms de CPU por turno. Acima de ~10 conversas simultâneas, cada conversa a
+  mais vira fila: com 40, a mediana vai a 6,7 s para um modelo de 1,5 s.
 - **O desenho ideal é um loop orientado a eventos.** Cada turno vira uma máquina de estados explícita,
   e cada conversa tem uma caixa de entrada com um único consumidor. O perfil passa a ser um valor
   imutável passado a cada chamada, nunca estado global. As ferramentas rodam fora do loop, e cada
   passo é gravado como evento.
 - **A linguagem recomendada é Go.** Rust e Elixir são alternativas defensáveis (seção 4).
-- **Ganho estimado no motor:** de 10 a 30 vezes menos CPU por turno e de 40 a 100 vezes mais vazão
-  por máquina de 4 vCPU. O atraso de fila até a saturação vai de segundos para menos de 50 ms. Um
-  perfil parado passa a custar perto de zero, e carregar um perfil cai de 0,3 a 5 s para
-  milissegundos (seção 5).
+- **Ganhos medidos:** um processo do Hermes por núcleo dá **3,1× a vazão** nos mesmos núcleos, sem
+  mudar código do Hermes. O piso de um loop mínimo em Go gasta **~1 ms de CPU por turno**, contra
+  ~150 a 230 ms do Hermes, e atende 1.280 conversas simultâneas sem fila, usando menos de 1 núcleo.
+  Um loop real em Go custaria mais que o piso; a estimativa é de 5 a 20 ms, ainda de 10 a 40 vezes
+  abaixo do Hermes (seção 5).
 - **Custo:** a inferência é paga pelo usuário, então o motor é a principal parte do custo que cabe
   ao Wingtip, e o loop ideal a reduz de 10 a 100 vezes. Em valor absoluto ela já é pequena por
   mensagem. O que pesa é a capacidade reservada para picos e os agentes sempre carregados (seção
   5.3).
-- **Recomendação:** não reescrever agora. Seguir com o Hermes, com os patches e o carregamento sob
-  demanda, e com vários processos por máquina para contornar o GIL (seção 7). Rever quando o motor
-  aparecer como custo ou latência relevantes em produção.
+- **Recomendação (seção 7):** já, um processo por núcleo. Em seguida, um patch para manter o
+  transcript da sessão em memória, que é o maior item do perfil. A reescrita em Go se justifica
+  pelos números e deve ser planejada, com um gatilho claro para começar.
 
 ## 2. Como o loop do Hermes funciona hoje
 
@@ -259,48 +260,42 @@ JSON, montagem do pedido e leitura do stream. É exatamente o caso para que goro
 - **Python continua do lado das ferramentas**, fora do loop. O ecossistema de ferramentas, MCP e
   skills do Hermes é Python, e não há razão para portá-lo.
 
-## 5. Ganhos estimados
+## 5. Ganhos
 
-Todos os números da coluna "Loop ideal" são *(est.)*: vêm do trabalho mínimo de um turno, não de
-uma medição. Trabalho mínimo de um turno com histórico quente:
-
-| Passo | CPU *(est.)* |
-| --- | --- |
-| Admissão e autenticação | ~0,1 ms |
-| Histórico: em memória, ou 1 leitura do banco se frio | 0 a 3 ms |
-| Montar o pedido: prefixo já em bytes, serializar só a cauda | 0,5 a 3 ms |
-| HTTP/2 com conexão reaproveitada | 0,1 a 0,5 ms |
-| Ler o stream: 200 a 1.000 pedaços de JSON pequenos | 1 a 5 ms |
-| Gravar mensagens e evento | 1 a 3 ms |
-| Contagem de tokens incremental (sem retokenizar o histórico) | 1 a 10 ms |
-| **Total** | **~5 a 25 ms**, mais folga: **10 a 30 ms** |
+O trabalho mínimo de um turno foi medido com um protótipo descartável (`bench/loop/floor`, seção 6):
+**~1 ms de CPU por turno** com 30 KB de ferramentas, streaming, SQLite e histórico crescente. Um
+loop real soma memória, skills, compactação, recuperação de erros e chamadas auxiliares. A
+estimativa para ele é de **5 a 20 ms** por turno *(est.)*, de 5 a 20 vezes o piso.
 
 ### 5.1 Motor
 
-| Medida | Hermes hoje (com patches) | Loop ideal *(est.)* | Ganho *(est.)* |
-| --- | --- | --- | --- |
-| CPU por turno (modelo falso) | ~0,29 s | 10 a 30 ms | 10 a 30× |
-| Núcleos usados por processo | ~1,2 | todos | 3× numa máquina de 4 vCPU |
-| Vazão máxima, 4 vCPU, 1 processo | ~4 turnos/s | 130 a 400 turnos/s | 30 a 100× |
-| Conversas simultâneas antes de fila (turno de 5 s, lei de Little) | ~20 | 650 a 2.000 | 30 a 100× |
-| Atraso de fila em c20 | ~4,2 s | < 50 ms | some |
-| Processo em repouso | 287 a 294 MB, 0,7 s de CPU/min | 30 a 60 MB, ~0,1 s/min | 5× em RAM |
-| Perfil carregado e parado | 7,2 MB e 0,25 s de CPU/min | ~0 (linha no banco) | some |
-| Conversa ativa | agente em cache com estado do perfil | histórico (0,1 a 0,5 MB) | 10× ou mais |
-| Carregar um perfil a frio | 0,3 a 5 s | 1 a 5 ms | 100 a 1.000× |
-| Partida do processo até atender | 16 a 30 s | < 1 s | 20× ou mais |
+Medido na mesma máquina (4 vCPU, motores em 3 núcleos, modelo falso de 1,5 s, 30 perfis):
+
+| Medida | Hermes, 1 processo | Hermes, 3 processos | Piso em Go (medido) | Loop real em Go *(est.)* |
+| --- | --- | --- | --- | --- |
+| CPU por turno | 157 a 230 ms (cresce com a carga e com o histórico) | 144 a 151 ms | 1,0 a 1,3 ms | 5 a 20 ms |
+| Núcleos usados na saturação | ~1,3 de 3 | ~2,5 de 3 | < 1 em 824 turnos/s | todos |
+| Vazão máxima (3 núcleos) | 5,6 turnos/s | 17,4 turnos/s | > 824 turnos/s (não saturou) | 150 a 600 turnos/s |
+| Mediana em c40 | 6,74 s | 2,40 s | 1,50 s | ~1,5 s |
+| Mediana em c80 | 13,48 s | 4,39 s | 1,50 s | ~1,5 s |
+| Memória do processo | 393 a 583 MB | ~455 MB cada | 24 MB (30 conversas), 565 MB (1.280 longas) | 30 a 100 MB + histórico |
+| CPU em repouso, 30 perfis | 1,27 s/min | não medido | 0 | ~0 |
+
+Do `wingtip_lazy/README.md` (não medido de novo aqui): perfil carregado e parado custa 7,2 MB e
+0,25 s de CPU/min; carregar um perfil a frio leva de 0,3 a 5 s; o processo leva de 16 a 30 s para
+partir. No loop ideal *(est.)*, perfil parado é uma linha no banco, carregar leva milissegundos e a
+partida leva menos de 1 s.
 
 O motor deixa de ser o limite: quem passa a limitar é o provedor de LLM (taxa e concorrência) e os
 executores de ferramentas.
 
 ### 5.2 Para o usuário
 
-- **Sem pico:** quase nada muda. Um turno sem disputa já leva 0,8 a 1 s, contra 0,5 s do modelo
-  falso, e o LLM real leva de 2 a 20 s. O ganho seria de 0,3 a 0,5 s por turno.
-- **Em pico:** é aqui que se ganha. Hoje, acima de ~20 conversas simultâneas por processo, cada
-  conversa a mais soma fila para todas. No loop ideal, um processo de 4 vCPU segura centenas antes
-  de qualquer fila. Os números citados no pedido do estudo (24 conversas a 4,4 s) estão nessa
-  faixa de fila.
+- **Sem pico:** pouco muda. Com 5 conversas simultâneas, o Hermes soma ~0,2 s ao modelo de 1,5 s
+  (mediana de 1,72 s), e o LLM real leva de 2 a 20 s.
+- **Em pico:** é aqui que se ganha. Hoje, acima de ~10 conversas simultâneas por processo, cada
+  conversa a mais soma fila para todas: com 40, a mediana vai a 6,7 s. Com um processo por núcleo,
+  2,4 s. No piso em Go, 1,5 s até 1.280 conversas.
 
 ### 5.3 Custo
 
@@ -339,40 +334,52 @@ por mensagem):
 - **Testabilidade:** `transition` é uma função pura. A escada de recuperação vira uma tabela
   testável sem rede.
 
-## 6. Plano de benchmark (para quando houver protótipo)
+## 6. Medições de 06/12/2026
 
-Nada disso foi implementado. O plano reaproveita a bancada deste repositório:
+Detalhes, scripts e dados brutos em [`bench/loop/`](../bench/loop/README.md). Resumo:
 
-1. **Protótipo mínimo:** loop em Go com um único provedor compatível com OpenAI, streaming, uma
-   ferramenta falsa via RPC (resposta em 50 ms), histórico em SQLite e caixa de entrada por
-   conversa. Sem memória, sem skills, sem compactação.
-2. **Mesma bancada dos patches:** 30 perfis, 1,5 CPU (`--cpus 1.5`), `bench/mockllm.py` com 1,5 s,
-   rodadas intercaladas A/B/A/B contra a imagem com 0001-0057.
-3. **Medidas:**
-   - CPU por turno: utime+stime do processo dividido pelos turnos (`bench/cpu.sh`).
-   - Vazão de saturação e mediana/p99 em c20, c100, c500 e c2000.
-   - RSS e memória anônima em repouso, com 500 e 10.000 perfis cadastrados (`bench/mem.sh`).
-   - CPU em repouso por minuto (`bench/idlecpu.sh`).
-   - Primeira resposta de um perfil nunca carregado.
-   - Partida do processo até `/health`.
-4. **Turno com ferramentas:** 3 chamadas de ferramenta por turno, metade em paralelo, para medir o
-   custo das transições extras.
-5. **Critério de decisão:** a reescrita só vale se o protótipo mostrar pelo menos 10× menos CPU por
-   turno e mediana em c100 abaixo de 1,6 s (modelo de 1,5 s), na mesma máquina.
+1. **Teto do GIL confirmado.** Um processo do Hermes com os patches satura em ~5,6 turnos/s e usa
+   só ~1,3 dos 3 núcleos que tem. A CPU por turno sobe de 157 para 230 ms conforme a carga cresce:
+   é disputa pelo GIL.
+2. **Um processo por núcleo funciona.** Com 3 processos de 10 perfis cada, a vazão vai a 17,4
+   turnos/s (3,1×), e a CPU por turno cai para ~148 ms. Custo: ~455 MB por processo.
+3. **O piso de um loop orientado a eventos é ~1 ms por turno.** O protótipo descartável em Go
+   atendeu 1.280 conversas simultâneas com mediana de 1,51 s (modelo de 1,5 s), usando 0,84 núcleo.
+4. **O maior custo do Hermes é reler estado.** No perfil do GIL (py-spy), a chamada ao modelo é só
+   4%. Reler a conversa inteira do SQLite e recarregar o transcript somam ~22%. A admissão da
+   sessão leva ~10%, estimar tokens de todas as mensagens ~5%, o log em arquivo ~5% e copiar a
+   config ~5%. Reler e reestimar crescem com o tamanho da conversa: sessões de ~100 turnos
+   custaram 241 ms por turno, contra 198 ms de sessões novas.
+5. **Chamadas auxiliares:** o Hermes faz de 1,1 a 1,4 chamadas ao modelo por turno em sessões
+   longas (revisão em segundo plano) e 2 em sessões novas (título). Elas também são pagas pelo
+   usuário, e vale revisar se todas são necessárias no Wingtip.
+
+Limites: uma chamada ao modelo por turno, sem ferramentas; uma rodada por configuração, sem A/B
+intercalado; 3 núcleos. As diferenças grandes (3× e ~150×) estão muito acima do ruído.
 
 ## 7. Recomendação
 
-1. **Agora: não reescrever.** O valor do Hermes está na semântica do turno (cache de prompt,
-   alternância de papéis, compactação, recuperação) e nas adaptações por provedor. Isso são
-   dezenas de milhares de linhas testadas, e o custo do motor é pequeno perto do LLM.
-2. **Passo barato para contornar o GIL:** rodar N processos do Hermes por máquina (N ≈ núcleos),
-   cada um com uma fatia dos perfis por hash. Custa cerca de 290 MB de base por processo e
-   multiplica a vazão por até N. Vale medir antes de qualquer reescrita.
-3. **Experimento a acompanhar:** Python 3.14 free-threaded (sem GIL). Depende de todas as
-   extensões em C do Hermes suportarem esse modo, e o próprio Hermes assume o GIL em vários
-   pontos. Risco alto, mas custo de teste baixo.
-4. **Se a reescrita vier:** portar a semântica como especificação e testes de contrato, não o
-   código. Começar por um provedor (OpenRouter), manter as ferramentas em Python atrás de RPC e
-   migrar perfis aos poucos, com o Hermes atendendo o resto. Estimativa grosseira *(est.)*: de 6 a
-   10 semanas de uma pessoa para um loop com paridade nos recursos que o Wingtip usa. A maior parte
-   vai para recuperação de erros, compactação e streaming, não para o caminho feliz.
+Em ordem, do mais barato ao mais caro:
+
+1. **Já: um processo do Hermes por núcleo.** Repartir os perfis entre N processos por hash do id
+   (N = núcleos da máquina), com o roteador do Wingtip mandando cada perfil ao seu processo.
+   Ganho medido: 3,1× a vazão em 3 núcleos, e mediana em c40 de 6,7 s para 2,4 s. Custo: ~455 MB
+   de RAM por processo. Não muda nada no Hermes.
+2. **Próximo patch (0058+): transcript da sessão em memória.** Manter o histórico de cada sessão viva
+   no processo e só acrescentar mensagens, em vez de reler a conversa inteira do SQLite a cada turno.
+   No mesmo patch, a estimativa de tokens passa a ser incremental. Alvo: os ~27% do GIL que hoje vão
+   para reler e reestimar. Ganho estimado *(est.)*: de 20 a 30% menos CPU por turno, e o custo deixa
+   de crescer com o tamanho da conversa. Depois, o log em arquivo e a cópia da config (~10%).
+3. **Revisar as chamadas auxiliares.** Título e revisão em segundo plano somam de 10 a 100% de
+   chamadas a mais ao modelo. Desligar ou espaçar o que o Wingtip não usa reduz a conta do usuário e
+   a CPU do motor.
+4. **Planejar a reescrita em Go, com gatilho.** A diferença medida entre o piso (~1 ms) e o Hermes
+   (~150 ms) é grande demais para os patches fecharem, e o motor é o custo que cabe ao Wingtip.
+   Começar quando a frota de motores passar de ~3 máquinas no pico, ou quando a latência extra do
+   motor passar de 1 s em produção. Estimativa grosseira *(est.)*: de 6 a 10 semanas de uma pessoa
+   para paridade nos recursos que o Wingtip usa. O caminho: portar a semântica do turno como
+   especificação e testes de contrato, manter ferramentas e MCP em Python atrás de RPC, começar
+   pela API com um provedor (OpenRouter) e migrar perfis aos poucos, com o Hermes atendendo o resto.
+5. **Experimento a acompanhar:** Python 3.14 sem GIL (free-threaded). Depende de todas as extensões
+   em C do Hermes suportarem esse modo, e o próprio Hermes assume o GIL em vários pontos. Risco alto,
+   custo de teste baixo.
