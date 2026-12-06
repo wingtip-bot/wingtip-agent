@@ -19,6 +19,17 @@ RUN cd /opt/hermes && git apply --exclude='tests/*' /tmp/wingtip-patches/*.patch
     && .venv/bin/python3 -m compileall -q $(git apply --numstat --exclude='tests/*' /tmp/wingtip-patches/*.patch 2>/dev/null | awk '{print $3}' | grep '\.py$' | sort -u) \
     && rm -rf /tmp/wingtip-patches
 
+# WhatsApp Web (Baileys) bridge dependencies, installed once in the image instead of by the adapter at first
+# connect (the install tree is root-owned, so Hermes would mirror the bridge into every profile home and run npm
+# install there: ~one node_modules per WhatsApp agent). The stamp is the adapter's own freshness check
+# (plugins/platforms/whatsapp/adapter.py _ensure_bridge_deps: first 16 hex of sha256(package.json)); with the dir
+# owned by hermes, resolve_whatsapp_bridge_dir() uses it in place and every profile shares one copy.
+RUN cd /opt/hermes/scripts/whatsapp-bridge \
+    && npm ci --omit=dev --no-audit --no-fund --loglevel=error \
+    && sha256sum package.json | cut -c1-16 > node_modules/.hermes-pkg-hash \
+    && rm -rf /root/.npm \
+    && chown -R hermes:hermes /opt/hermes/scripts/whatsapp-bridge
+
 # Wingtip's control bridge (stdin/stdout JSON lines -> gateway control socket, as uid hermes).
 COPY image/bridge.py /opt/wingtip/bridge.py
 

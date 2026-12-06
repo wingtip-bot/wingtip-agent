@@ -62,6 +62,7 @@ failure that does not also happen on unmodified a428f534).
 | 0034-0038 | hermes_cli/config.py, config_backend.py, config_effective.py, gateway/run_turn_runner.py, model_tools.py, left_core_migration.py, persistence sessions + session_authority | Round 3: config signatures checked once a second within a turn (another process's edit seen up to 1 s later), tool-definitions memo capped per profile, .env fingerprint by stat, session runtime counters without the full row | not yet |
 | 0039 | plugins/platforms/telegram/adapter.py | TELEGRAM_WEBHOOK_PORT/_HOST read from the launch process under multiplex: every Telegram bot after the first failed to bind its webhook listener (needed by Wingtip's Telegram webhook) | not yet |
 | 0040 | gateway/config.py, config_env.py, session_local_recovery.py | Bundled platform manifests re-parsed on every profile serve (config env pass and receipt heal): 123 ms CPU per serve | not yet; main fixed the config half (#160281) |
+| 0041 | scripts/whatsapp-bridge/bridge.js, bridge_helpers.js | Backport of upstream 0f30988f2b (not a perf patch): the bridge asked only fetchLatestBaileysVersion(), whose answer is stale, so WhatsApp closed every connect and pairing with 405 (measured Dec 6, 2026 with 0.23.5). Now the newest of that and web.whatsapp.com's build | upstream main already |
 
 Measured together (30 profiles, 1.5 CPU, mock model 1.5 s, base and patched
 interleaved): saturation 1.9 to 3.2 turns/s (+70%); c20 p50 9.5 to 5.7 s; CPU

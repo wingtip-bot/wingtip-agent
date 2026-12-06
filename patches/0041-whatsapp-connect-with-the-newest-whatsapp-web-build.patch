@@ -1,0 +1,147 @@
+From 0f30988f2b28fe4162461f7815f4caff12c9fb13 Mon Sep 17 00:00:00 2001
+From: Hayden <huiyuen@gmail.com>
+Date: Tue, 1 Dec 2026 08:45:30 +0800
+Subject: [PATCH] fix(whatsapp): connect with the newest WhatsApp Web build any
+ source reports
+
+fetchLatestBaileysVersion() reads a JSON file in the Baileys repo that is
+only bumped by a commit; it last changed on 2026-07-26 and still answers
+2.3000.1043857760 with isLatest: true. Once WhatsApp stopped accepting that
+build, every connect closed with 405 while the fetch kept "succeeding", so
+linked bridges dropped and never came back.
+
+The resolver now asks fetchLatestBaileysVersion() and
+fetchLatestWaWebVersion() (web.whatsapp.com) at once, each bounded by the
+existing timeout, ignores isLatest: false answers (the bundled build the
+fetchers return on failure), and uses the highest version. The cache keeps
+the newest build seen, so a round where only the older source answers does
+not step back.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ scripts/whatsapp-bridge/bridge.js         |  4 +-
+ scripts/whatsapp-bridge/bridge_helpers.js | 70 +++++++++++++++++++----
+ 2 files changed, 61 insertions(+), 13 deletions(-)
+
+diff --git a/scripts/whatsapp-bridge/bridge.js b/scripts/whatsapp-bridge/bridge.js
+index 2dc39b74e7..4d69092ad8 100644
+--- a/scripts/whatsapp-bridge/bridge.js
++++ b/scripts/whatsapp-bridge/bridge.js
+@@ -19,7 +19,7 @@
+  *   node bridge.js --port 3000 --session ~/.hermes/whatsapp/session
+  */
+ 
+-import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
++import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
+ import express from 'express';
+ import { Boom } from '@hapi/boom';
+ import pino from 'pino';
+@@ -425,7 +425,7 @@ function emitPairEvent(event) {
+ }
+ 
+ const scheduleReconnect = createReconnectScheduler(() => startSocket());
+-const getWAVersion = createVersionResolver(fetchLatestBaileysVersion);
++const getWAVersion = createVersionResolver([fetchLatestBaileysVersion, fetchLatestWaWebVersion]);
+ 
+ async function confirmPasskeyCode(code, signal) {
+   const terminal = createInterface({ input: process.stdin, output: process.stdout });
+diff --git a/scripts/whatsapp-bridge/bridge_helpers.js b/scripts/whatsapp-bridge/bridge_helpers.js
+index 1072cd41b6..9703d08c75 100644
+--- a/scripts/whatsapp-bridge/bridge_helpers.js
++++ b/scripts/whatsapp-bridge/bridge_helpers.js
+@@ -737,33 +737,81 @@ export function createReconnectScheduler(startFn, {
+   return scheduleReconnect;
+ }
+ 
++/** Compare two `[major, minor, patch]` WhatsApp Web versions numerically. */
++export function compareWaVersions(a, b) {
++  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
++    const diff = (a[i] || 0) - (b[i] || 0);
++    if (diff !== 0) return diff;
++  }
++  return 0;
++}
++
+ /**
+- * Version resolution guard. fetchLatestBaileysVersion() is a plain fetch to
+- * raw.githubusercontent.com with no AbortSignal; a stalled connection can
+- * pend forever and wedge the reconnect path (the scheduler above cannot
+- * retry past an await that never settles). Bound the fetch and fall back to
+- * the last known-good version, or the Baileys default before first success.
++ * Version resolution guard. Asks every source at once and connects with the
++ * newest build any of them reports.
++ *
++ * One source is not enough: fetchLatestBaileysVersion() reads a JSON file in
++ * the Baileys GitHub repo that is only bumped when someone commits it, and it
++ * answers `isLatest: true` whether or not WhatsApp still accepts that build.
++ * When WhatsApp raises its minimum, every connect closes with 405 while that
++ * fetch keeps "succeeding". fetchLatestWaWebVersion() reads web.whatsapp.com
++ * itself, so taking the highest answer follows WhatsApp without a pin.
++ *
++ * Each fetch is bounded: they are plain fetches with no AbortSignal, and a
++ * stalled one used to wedge the reconnect path (the scheduler above cannot
++ * retry past an await that never settles). An answer with `isLatest: false`
++ * is the build bundled in the library, which is what the fetchers return on
++ * failure, so it is ignored. The newest version seen so far is cached and
++ * reused when no source answers; before any success the resolver returns
++ * null and callers fall back to the Baileys default.
+  */
+-export function createVersionResolver(fetchVersionFn, {
++export function createVersionResolver(fetchVersionFns, {
+   timeoutMs = 15000,
+   log = console.log,
+ } = {}) {
++  const fetchers = Array.isArray(fetchVersionFns) ? fetchVersionFns : [fetchVersionFns];
+   let cachedVersion = null;
+-  return async function resolveVersion() {
++
++  const bounded = async (fetchVersionFn) => {
+     let timer = null;
+     try {
+-      const { version } = await Promise.race([
++      return await Promise.race([
+         fetchVersionFn(),
+         new Promise((_, reject) => {
+           timer = setTimeout(() => reject(new Error('version fetch timed out')), timeoutMs);
+         }),
+       ]);
+-      cachedVersion = version;
+-    } catch (err) {
+-      log(`⚠️  Baileys version fetch failed (${err?.message || err}); using ${cachedVersion ? 'cached version' : 'library default'}.`);
+     } finally {
+       if (timer) clearTimeout(timer);
+     }
++  };
++
++  return async function resolveVersion() {
++    const results = await Promise.allSettled(fetchers.map(bounded));
++    const answers = [];
++    const failures = [];
++    for (const result of results) {
++      if (result.status === 'rejected') {
++        failures.push(result.reason?.message || String(result.reason));
++      } else if (!Array.isArray(result.value?.version) || result.value.isLatest === false) {
++        failures.push(result.value?.error?.message || 'stale or missing version');
++      } else {
++        answers.push(result.value.version);
++      }
++    }
++
++    if (answers.length === 0) {
++      log(`⚠️  WhatsApp Web version fetch failed (${failures.join('; ')}); using ${cachedVersion ? 'cached version' : 'library default'}.`);
++      return cachedVersion;
++    }
++
++    const newest = answers.reduce((best, v) => (compareWaVersions(v, best) > 0 ? v : best));
++    if (!cachedVersion || compareWaVersions(newest, cachedVersion) > 0) {
++      if (answers.length > 1 && answers.some(v => compareWaVersions(v, newest) !== 0)) {
++        log(`ℹ️  WhatsApp Web version sources disagree (${answers.map(v => v.join('.')).join(', ')}); using ${newest.join('.')}.`);
++      }
++      cachedVersion = newest;
++    }
+     return cachedVersion;
+   };
+ }
+-- 
+2.53.0
+
