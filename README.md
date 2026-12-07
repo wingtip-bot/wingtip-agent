@@ -16,11 +16,12 @@ of agent A and a turn of agent B can run at the same time in the same process wi
 
 Wingtip runs agents that way, plus three things from this repository:
 
-- **Parking.** Idle profiles carry Hermes' own `gateway.parked` marker and are not loaded; a message loads its
-  agent with the `serve-profile` control verb and an idle timer unloads it (`wingtip_lazy/`). Memory follows the
+- **Parking.** Profiles with no message in progress carry Hermes' own `gateway.parked` marker and are not loaded; a
+  message loads its agent with the `serve-profile` control verb, and a timer unloads it after a quiet spell
+  (`wingtip_lazy/`). Memory follows the
   agents in use, not the agents that exist.
 - **Patches.** Upstream multiplexing works, but it was built for a handful of profiles, not thousands. The
-  patches in [`patches/`](patches) make one process cheaper per profile and close two isolation gaps. They are
+  patches in [`patches/`](patches) make one process cheaper per profile and close three isolation gaps. They are
   applied on top of the pinned upstream image by [`image/Dockerfile`](image/Dockerfile).
 - **An isolation suite.** [`isolation/`](isolation) starts the engine the way production does and tries to read
   one agent's data from another, including many agents taking turns at once. It is the gate for every new
@@ -39,7 +40,7 @@ and the public internet. The browser tool drives a Chromium in a separate contai
 
 | Patches | What they do |
 | --- | --- |
-| 0001-0038, 0040, 0042-0057 | Performance: per-profile work Hermes repeated on every read, turn or tick (SQLite connections reopened, config re-read and deep-copied, paths resolved, status published, catalogs re-parsed, pollers per profile). Measured together on 30 profiles with a mock model: +70% throughput at saturation, -35% CPU per turn, 100 idle profiles from 0.97 to 0.11 core, first load of a parked profile from 4 to 1.5 s; later rounds added roughly another 10-20%. |
+| 0001-0038, 0040, 0042-0057 | Performance: per-profile work Hermes repeated on every read, turn or tick (SQLite connections reopened, config re-read and deep-copied, paths resolved, status published, catalogs re-parsed, pollers per profile). Measured together on 30 profiles with a mock model: +70% throughput at saturation, -35% CPU per turn, 100 loaded profiles with no message in progress from 0.97 to 0.11 core, first load of a parked profile from 4 to 1.5 s; later rounds added roughly another 10-20%. |
 | 0039 | Telegram: under multiplexing, every bot after the first failed to bind its webhook listener (read the port from the process, not the profile). |
 | 0041 | Backport of an upstream WhatsApp bridge fix (WhatsApp closed connections with 405). |
 | 0058 | Isolation: on `/v1/chat/completions` a client-chosen session id could load another profile's conversation, because session ownership was looked up across every profile. A turn now adopts only its own profile's sessions. |
