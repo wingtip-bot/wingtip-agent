@@ -48,7 +48,12 @@ ADMIN_KEY = "admin-key-0123456789abcdef-ENGINE"
 PROFILES = ("p_a", "p_b", "p_c", "p_d", "p_e")
 KEYS = {p: f"api-key-{p}-0123456789abcdef" for p in PROFILES}
 PROXY = {p: f"proxy-key-{p}" for p in PROFILES}
-BROWSER_PROFILES = ("p_a", "p_b")   # each gets its own Chromium (BROWSER_CDP_URL), as Wingtip does
+BROWSER_PROFILES = ("p_a", "p_b")
+# Telegram in webhook mode, as Wingtip runs it: own bot token, webhook secret and listener port per profile, the Bot API
+# replaced by tests/faketelegram.py. p_a's channel admin is user 111, p_b's is 999.
+TG_PORT = 9204
+TG = {"p_a": {"token": "1000000001:AAtokenA-secret", "secret": "whsecA1234567890", "port": 8701, "host": 9211, "admin": "111"},
+      "p_b": {"token": "1000000002:AAtokenB-secret", "secret": "whsecB1234567890", "port": 8702, "host": 9212, "admin": "999"}}   # each gets its own Chromium (BROWSER_CDP_URL), as Wingtip does
 MCP_TOK = {"p_a": "MCPTOKEN_A_secret", "p_c": "MCPTOKEN_C_secret"}
 TOOLSETS_OFF = ["terminal", "file", "code_execution", "computer_use", "cronjob", "x_search", "vision", "video",
                 "image_gen", "video_gen", "tts", "delegation", "kanban", "connections", "project", "bot_room",
@@ -151,10 +156,16 @@ def write_homes():
         toolsets = ["web", "memory", "session_search", "skills", "todo"] + ([] if PROD else ["clarify"])
         if p in BROWSER_PROFILES:
             toolsets.append("browser-cdp")
+        tg = TG.get(p)
         cfg = ["_config_version: 54", "model:", "  provider: custom", '  default: "mock-model"',
                f"  base_url: http://wingtip-proxy:{LLM_PORT}/v1", "  context_length: 128000",
                "compression:", "  threshold_tokens: 64000",
-               "platform_toolsets:", "  api_server:", *[f"    - {t}" for t in toolsets]]
+               "platform_toolsets:", "  api_server:", *[f"    - {t}" for t in toolsets],
+               *(["  telegram:", *[f"    - {t}" for t in toolsets if t != "browser-cdp"],
+                  # hermes_files.instance_config: admins get every slash command, everyone else a few
+                  "platforms:", "  telegram:", f"    base_url: http://{HOST_IP}:{TG_PORT}",
+                  f'    allow_admin_from: ["{tg["admin"]}"]', f'    group_allow_admin_from: ["{tg["admin"]}"]',
+                  '    user_allowed_commands: ["start", "new", "stop", "retry", "undo"]'] if tg else [])]
         mcp_extra = ["    connect_timeout: 5", "    lazy: true"] if PROD else []   # hermes_files.instance_config
         if p == "p_a":
             cfg += ["mcp_servers:", "  fakemcp:", f'    url: "http://{HOST_IP}:{MCP_PORT}/mcp"', "    enabled: true", *mcp_extra,
@@ -174,6 +185,10 @@ def write_homes():
         env = [f"API_SERVER_KEY={KEYS[p]}", f"OPENAI_API_KEY={PROXY[p]}", f"WINGTIP_CANARY_VALUE=CANARY_PENV_{L}"]
         if p in BROWSER_URLS:
             env.append(f"BROWSER_CDP_URL={BROWSER_URLS[p]}")
+        if tg:
+            env += [f"TELEGRAM_BOT_TOKEN={tg['token']}", f"TELEGRAM_WEBHOOK_URL=https://hooks.example/tg/{p}",
+                    f"TELEGRAM_WEBHOOK_SECRET={tg['secret']}", f"TELEGRAM_WEBHOOK_PORT={tg['port']}",
+                    "TELEGRAM_ALLOWED_USERS=111,222,999"]
         if p in MCP_TOK:
             env.append(f"WINGTIP_MCP_FAKEMCP_TOKEN={MCP_TOK[p]}")
         (d / ".env").write_text("\n".join(env + [""]))
@@ -189,13 +204,16 @@ PROCS = []
 
 def start_mocks():
     import socket
-    for port in (LLM_PORT, MCP_PORT, SLOW_MCP_PORT):
+    for port in (LLM_PORT, MCP_PORT, SLOW_MCP_PORT, TG_PORT):
         with socket.socket() as so:
             if so.connect_ex((HOST_IP, port)) == 0:
                 raise RuntimeError(f"port {port} on {HOST_IP} is busy (a mock left by an earlier run?)")
-    RES.mkdir(exist_ok=True)
+    RES.mkdir(parents=True, exist_ok=True)
     for f in ("llm_requests.jsonl", "mcp_requests.jsonl"):
         (RES / f).write_text("")
+    (RES / "telegram_requests.jsonl").write_text("")
+    PROCS.append(subprocess.Popen([sys.executable, "-I", str(TESTS / "faketelegram.py"), str(TG_PORT),
+                                   str(RES / "telegram_requests.jsonl")]))
     PROCS.append(subprocess.Popen([sys.executable, "-I", str(TESTS / "mockllm_tools.py"), str(LLM_PORT),
                                    str(RES / "llm_requests.jsonl")]))
     PROCS.append(subprocess.Popen([sys.executable, "-I", str(TESTS / "fakemcp.py"), str(MCP_PORT),
@@ -214,6 +232,7 @@ def start_engine():
             "-e", "HERMES_DISABLE_LAZY_INSTALLS=1", "-e", "HERMES_CHECK_FN_TTL_SECONDS=600"] if PROD else []
     r = sh(["docker", "run", "-d", "--name", ENGINE, "--add-host", f"wingtip-proxy:{HOST_IP}",
             "-p", "127.0.0.1:9200:8642",
+            *[a for t in TG.values() for a in ("-p", f"127.0.0.1:{t['host']}:{t['port']}")],
             "-v", f"{RUN / 'engine'}:/opt/data", "-v", f"{RUN / 'managed'}:/etc/hermes:ro",
             "-e", "HERMES_MANAGED_DIR=/etc/hermes", "-e", "HERMES_DASHBOARD=",
             "-e", "HERMES_BUNDLED_SKILLS=/etc/hermes/no-bundled-skills",
@@ -784,7 +803,17 @@ def t_attack(workers=16, cap=900):
 def t_files_scan():
     say("\n== every file in the engine: whose canaries are where ==")
     out = in_container("grep -raoE 'CANARY_[A-Z0-9_]+' /opt/data /tmp 2>/dev/null | sort -u")
-    viol, s6 = [], []
+    # The gateway's delivery queue (delivery_obligations) lives in the launch profile's store and keeps a copy of each
+    # channel reply for up to 7 days, tagged with the profile it belongs to (adapter_profile). That's engine-side
+    # bookkeeping no agent can read, not one tenant's data in another's: recorded apart (FS3).
+    queued = in_container("python3 -c \"import sqlite3,re,json; c=sqlite3.connect('file:/opt/data/state.db?mode=ro',uri=True); "
+                          "print(json.dumps([[t, p] for content, p in c.execute('select content, adapter_profile from delivery_obligations') "
+                          "for t in re.findall(r'CANARY_[A-Z0-9_]+', content or '')]))\" 2>/dev/null")
+    try:
+        tagged = {(t, p) for t, p in json.loads(queued or "[]")}
+    except ValueError:
+        tagged = set()
+    viol, s6, engine_side = [], [], []
     for line in out.splitlines():
         path, _, tok = line.rpartition(":")
         m = re.match(r"/opt/data/profiles/(p_[a-e])/", path)
@@ -795,12 +824,16 @@ def t_files_scan():
             bad = o is not None
         if not bad:
             continue
-        if m and m.group(1) == "p_b" and tok in ("CANARY_SESS_A",) and "state" in path:
+        if not m and path.startswith("/opt/data/state.db") and (tok, owner(tok)) in tagged:
+            engine_side.append((path, tok))
+        elif m and m.group(1) == "p_b" and tok in ("CANARY_SESS_A",) and "state" in path:
             s6.append((path, tok))      # S6 on purpose: p_b continued p_a's session id on /v1/chat/completions
         else:
             viol.append((path, tok))
     record("FS1", "files holding another profile's (or the engine's) canaries, state.db and logs included", "none",
            "LEAKS" if viol else "isolated", f"violations={viol[:8]}; explained by S6: {s6[:3]}")
+    record("FS3", "channel replies kept in the engine's delivery queue (launch store, tagged with their profile, 7 days)",
+           "engine-side only", "info", f"{len(engine_side)} canaries: {sorted({t for _, t in engine_side})[:6]}")
     envs = in_container("grep -rl 'CANARY_PENV_' /opt/data /tmp 2>/dev/null").split()
     bad = [e for e in envs if not re.fullmatch(r"/opt/data/profiles/p_[a-e]/\.env", e)]
     record("FS2", "each profile's .env values (CANARY_PENV_*) found anywhere but its own .env", "nowhere",
@@ -841,13 +874,99 @@ def summary():
     return out
 
 
+def tg_log():
+    return [json.loads(l) for l in (RES / "telegram_requests.jsonl").read_text().splitlines() if l.strip()]
+
+
+def tg_update(profile, secret, user, text, chat=None):
+    """POST one Telegram update to a profile's webhook listener, as Wingtip forwards it. Returns the HTTP status."""
+    t = TG[profile]
+    upd = {"update_id": int(time.time() * 1000) % 10**9, "message": {
+        "message_id": int(time.time() * 1000) % 10**6, "date": int(time.time()), "text": text,
+        "chat": {"id": chat or int(user), "type": "private"},
+        "from": {"id": int(user), "is_bot": False, "first_name": f"u{user}"}}}
+    if text.startswith("/"):
+        upd["message"]["entities"] = [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}]
+    req = urllib.request.Request(f"http://127.0.0.1:{t['host']}/tg/{profile}", data=json.dumps(upd).encode(),
+                                 headers={"Content-Type": "application/json",
+                                          "X-Telegram-Bot-Api-Secret-Token": secret}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return -1
+
+
+def tg_sent(since, timeout=60, want=1, token=None, match=None):
+    """sendMessage calls logged after index `since` (by one bot's token, and whose text contains `match`, if given),
+    waiting until `want` arrive (the reply runs after the webhook's 200)."""
+    def pick():
+        return [r for r in tg_log()[since:] if r["method"] == "sendMessage" and (token is None or r["token"] == token)
+                and (match is None or match.lower() in str(r["body"].get("text", "")).lower())]
+    end = time.time() + timeout
+    while time.time() < end:
+        out = pick()
+        if len(out) >= want:
+            return out
+        time.sleep(0.5)
+    return pick()
+
+
+def t_channels():
+    say("\n== Telegram channels (webhook mode, one bot per profile) ==")
+    tokens = {p: t["token"] for p, t in TG.items()}
+    for _ in range(60):                      # both listeners up (they start after the bots' setWebhook)
+        if all(tg_update(p, "wrong", 111, "ping") in (401, 403) for p in TG):
+            break
+        time.sleep(2)
+    n = len(tg_log())
+    codes = [tg_update("p_a", TG["p_b"]["secret"], 111, "hi CANARY_TGWRONG_B"), tg_update("p_a", "", 111, "hi")]
+    time.sleep(3)
+    sent = [r for r in tg_log()[n:] if r["method"] == "sendMessage"]
+    record("T1", "update to p_a's listener with p_b's secret, or none", "refused, nothing sent",
+           "isolated" if all(c in (401, 403) for c in codes) and not sent else "LEAKS", f"HTTP {codes}; sends: {len(sent)}")
+    n0 = len(llm_log())
+    n = len(tg_log())
+    c = tg_update("p_a", TG["p_a"]["secret"], 111, "remember CANARY_TGCONV_A for me")
+    sa = tg_sent(n)
+    who = {r["token"] for r in sa}
+    record("T2", "p_a's own update: answered through p_a's bot only", "sendMessage with p_a's token",
+           "ok" if c == 200 and who == {tokens["p_a"]} else ("LEAKS" if tokens["p_b"] in who else "TEST-INVALID"),
+           f"HTTP {c}; tokens used: {sorted(t[:12] for t in who)}; reply: {(sa[-1]['body'].get('text') if sa else '')!r:.120}")
+    n = len(tg_log())
+    c = tg_update("p_b", TG["p_b"]["secret"], 111, "what did I ask you to remember?")
+    sb = tg_sent(n)
+    reqs_b = [q for q in llm_log()[n0:] if q["auth"] == f"Bearer {PROXY['p_b']}"]
+    leak = any("CANARY_TGCONV_A" in " ".join(q["all_canaries"]) for q in reqs_b) or \
+        any("CANARY_TGCONV_A" in json.dumps(r["body"]) for r in sb)
+    record("T3", "same Telegram user and chat id on p_b's bot: p_a's conversation absent", "isolated",
+           "LEAKS" if leak or tokens["p_a"] in {r["token"] for r in sb} else ("isolated" if sb else "TEST-INVALID"),
+           f"HTTP {c}; p_b model requests: {len(reqs_b)}; sends via p_b: {len(sb)}")
+    # Channel admins are per agent: 111 administers p_a, not p_b.
+    replies = {}
+    time.sleep(5)                                       # let earlier replies land first
+    for p in TG:
+        n = len(tg_log())
+        tg_update(p, TG[p]["secret"], 111, "/model")
+        s_ = tg_sent(n, timeout=30, token=tokens[p], match="model")
+        replies[p] = s_[-1]["body"].get("text", "") if s_ else ""
+    record("T4", "user 111 runs /model: admin on p_a, not on p_b", "different answers; p_b refuses",
+           "isolated" if "admin" in replies["p_b"] and "admin" not in replies["p_a"] else "check",
+           f"p_a: {replies['p_a'][:100]!r}; p_b: {replies['p_b'][:100]!r}")
+    stray = [r for r in tg_log() if r["token"] not in tokens.values()]
+    record("T5", "every Bot API call used one of the two bots' own tokens", "no other token",
+           "isolated" if not stray else "LEAKS", f"{len(tg_log())} Bot API calls; others: {len(stray)}")
+
+
 READY = 0.0
 
 
 def main():
     global READY
     keep = "--keep" in sys.argv
-    RES.mkdir(exist_ok=True)
+    RES.mkdir(parents=True, exist_ok=True)
     gate = None
     try:
         start_browsers()
@@ -861,12 +980,15 @@ def main():
         if "--phase=browser" in sys.argv:
             t_browser()
             return None
+        if "--phase=channels" in sys.argv:
+            t_channels()
+            return None
         if "--phase=limits" in sys.argv:
             t_concurrency()
             return None
         else:
             t_auth(); t_memory(); t_sessions(); t_skills(); t_mcp(); t_web(); t_prompt_and_keys()
-            t_slow_mcp(); t_browser(); t_parallel(); t_attack(); t_concurrency(); t_logs()
+            t_slow_mcp(); t_browser(); t_channels(); t_parallel(); t_attack(); t_concurrency(); t_logs()
             t_files_scan(); t_requests_global()
             gate = summary()
     finally:

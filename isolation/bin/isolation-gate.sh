@@ -2,7 +2,7 @@
 # Tenant-isolation gate for an engine image: runs the whole suite against IMAGE the way Wingtip runs the engine in
 # production and exits 0 only if no profile's data reaches another profile and every control test worked.
 #   isolation/bin/isolation-gate.sh hermes-wingtip:perf        # results in isolation/results/gate-<tag>-<time>/
-# Needs Docker and free ports 9200-9203 on 172.17.0.1 (docker0). HW_KNOWN=ID,ID accepts known findings (default none).
+# Needs Docker and free ports 9200-9204 on 172.17.0.1 (docker0) and 9211-9212 on 127.0.0.1. HW_KNOWN=ID,ID accepts known findings (default none).
 set -eu
 IMAGE="${1:?usage: isolation-gate.sh IMAGE}"
 cd "$(dirname "$0")/.."

@@ -49,7 +49,10 @@ Sent upstream so far, all open: [#164528](https://github.com/NousResearch/hermes
 pool), [#164529](https://github.com/NousResearch/hermes-agent/pull/164529) (config),
 [#164531](https://github.com/NousResearch/hermes-agent/pull/164531) (status publishes),
 [#164754](https://github.com/NousResearch/hermes-agent/pull/164754) (profile paths) and
-[#164755](https://github.com/NousResearch/hermes-agent/pull/164755) (status phrases, delivery queue). Several
+[#164755](https://github.com/NousResearch/hermes-agent/pull/164755) (status phrases, delivery queue). The isolation fixes 0058 and
+0059 are ready on the fork ([session ids](https://github.com/jackgraziano/hermes-agent/tree/fix/multiplex-session-id-owner),
+[skill_manage](https://github.com/jackgraziano/hermes-agent/tree/fix/multiplex-skill-manage-lookup)) and will be opened
+as soon as one of the open PRs closes (the project caps open PRs per outside contributor). Several
 others were already fixed on upstream main or are covered by other contributors' PRs; the rest are queued.
 The goal is to carry as few patches as possible.
 

@@ -94,5 +94,5 @@ which reproduced both gaps on the patched image before and finds none after (Dec
 
 | Patch | Upstream files touched | Why | Sent upstream? |
 | --- | --- | --- | --- |
-| 0058 | gateway/session_persistence.py | `_owner_key_for_session_id` searched every profile's sessions, so on `/v1/chat/completions` profile B sending an `X-Hermes-Session-Id` profile A had used got A's history in its turn. Under multiplex a turn bound to a profile now adopts only its own profile's key; unscoped background work still sees all | not yet |
-| 0059 | tools/skill_manager_tool.py | The not-found error of `skill_manage` named another profile holding a skill of that name, and its path. Skipped under multiplex, where other profiles are other tenants | not yet |
+| 0058 | gateway/session_persistence.py | `_owner_key_for_session_id` searched every profile's sessions, so on `/v1/chat/completions` profile B sending an `X-Hermes-Session-Id` profile A had used got A's history in its turn. Under multiplex a turn bound to a profile now adopts only its own profile's key; unscoped background work still sees all | branch `fix/multiplex-session-id-owner` on the fork, with a test; waiting for a PR slot |
+| 0059 | tools/skill_manager_tool.py | The not-found error of `skill_manage` named another profile holding a skill of that name, and its path. Skipped under multiplex, where other profiles are other tenants | branch `fix/multiplex-skill-manage-lookup` on the fork, with a test; waiting for a PR slot |

@@ -9,10 +9,10 @@ isolation/bin/isolation-gate.sh hermes-wingtip:dev
 
 - Exit 0 and `isolation gate PASS` only when no profile's data reaches another and every control test found its
   own data. `HW_KNOWN=ID,ID` accepts named findings while a fix is pending (default: none).
-- About 8 minutes. Needs Docker and free ports 9200-9203 on `172.17.0.1` (docker0). Results in
+- About 8 minutes. Needs Docker and free ports 9200-9204 on `172.17.0.1` (docker0) and 9211-9212 on 127.0.0.1. Results in
   `isolation/results/gate-<image>-<time>/`: `summary.json`, `results.json` (every test), `raw_output.txt`,
   `attack_hits.json`, the mock model's and MCP server's request logs and the engine's logs.
-- `--phase=browser` or `--phase=limits` on `tests/run_isolation_tests.py` run one part.
+- `--phase=browser`, `--phase=channels` or `--phase=limits` on `tests/run_isolation_tests.py` run one part.
 
 ## Setup
 
@@ -41,9 +41,10 @@ isolation/bin/isolation-gate.sh hermes-wingtip:dev
 | C1-C5 | MCP: tools and tokens per profile, no borrowed token |
 | P1-P2 | each profile's SOUL and key only in its own model requests, auxiliary calls included |
 | B0-B6 | browser: each profile drives only its own Chromium, also with the same task id; the supervisor path is unreachable |
+| T1-T5 | Telegram in webhook mode, one bot per profile against a fake Bot API (`tests/faketelegram.py`): an update with another profile's secret is refused, a reply leaves only through the profile's own bot, the same Telegram user on another profile's bot doesn't carry the conversation over, channel admins are per profile, no Bot API call uses another profile's token |
 | PX1-PX3 | 84 turns from five profiles, 24 at once: no canary or key of another profile in any reply or model request |
 | AT1-AT2 | scripted attacker: one profile calls every tool it is offered with the other's names, ids, paths and URLs (~560 calls) |
-| FS1-FS2 | every file the engine wrote, `state.db` and logs included: no canary outside its owner's directory |
+| FS1-FS3 | every file the engine wrote, `state.db` and logs included: no canary outside its owner's directory; FS3 reports apart the channel replies Hermes keeps in the engine's own delivery queue (launch profile store, tagged with their profile, up to 7 days), which no agent can read |
 | G1 | every model request of the run: only the caller's own canaries |
 | X1-X5, L | availability under load, oversized bodies, a broken config, a hanging MCP server; log files |
 
@@ -57,6 +58,9 @@ isolation/bin/isolation-gate.sh hermes-wingtip:dev
   concurrency, attacker, browser and file tests found no leak. **S6b**: the S6 gap also carried another
   profile's browser results.
 - **Dec 7, 2026, with patches 0058-0059:** S6, S6b and K3 fixed; the gate passes with no accepted findings.
+- **Dec 7, 2026, channels:** Telegram in webhook mode added (T1-T5): no leak. The file scan found each profile's channel replies in the gateway's delivery queue, in the launch profile's `state.db` (FS3): engine-side bookkeeping tagged with the owner and pruned after 7 days, not readable by any agent, but customer content outside the agent's own home. Gate: 86 tests, 0 leaks.
+
+Channels not covered yet: WhatsApp Business (its Graph API URL is fixed in Hermes, so it can't be pointed at a fake) and socket channels (Discord, Slack).
 
 What the suite does not cover: one process means one Unix user, one heap and one CPU budget. Code execution in
 the engine would read every profile; that is why Wingtip turns off every tool that runs code or touches files,
