@@ -1,0 +1,50 @@
+# Written by Wingtip (wingtip/hermes_files.py). Platform rules shared by every instance.
+agent:
+  max_turns: 30
+  disabled_toolsets:
+    - terminal
+    - file
+    - code_execution
+    - computer_use
+    - cronjob
+    - x_search
+    - vision
+    - video
+    - image_gen
+    - video_gen
+    - tts
+    - delegation
+    - kanban
+    - connections
+    - project
+    - bot_room
+    - desktop_ui
+    - onboarding
+    - catalog
+    - context_engine
+    - discord
+    - discord_admin
+approvals:
+  unattended_mode: deny
+  cron_mode: deny
+skills:
+  project_discovery: false
+  creation_nudge_interval: 20
+  inline_shell: false
+  external_dirs: []
+onboarding:
+  profile_build: "off"
+memory:
+  memory_enabled: true
+  user_profile_enabled: true
+  nudge_interval: 20
+compression:
+  threshold_tokens: 50000
+web:
+  extract_char_limit: 8000
+tools:
+  tool_search:
+    enabled: "off"
+auxiliary:
+  title_generation:
+    model_upgrade_enabled: false

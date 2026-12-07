@@ -2,12 +2,14 @@
 
 The rule of this repository is to change Hermes Agent as little as possible.
 
-## Current state: 38 performance patches, all meant for upstream
+## Current state: 59 patches (55 performance, 2 isolation, 2 platform fixes)
 
 Hermes Agent runs from the upstream image pinned in [`UPSTREAM`](UPSTREAM)
 plus the patches in `patches/`, which only make one gateway process cheaper to
-run with many profiles. None changes behavior; each comes with tests and was
-measured (see "Performance patches" below). The rest of this repository is our
+run with many profiles, or keep profiles of one process apart. The
+performance patches change no behavior; each comes with tests and was
+measured (see "Performance patches" below). The isolation patches are
+checked by the suite in `isolation/` (see "Isolation patches"). The rest of this repository is our
 own code and lives outside the Hermes source tree:
 
 | Path | What it is |
@@ -15,6 +17,7 @@ own code and lives outside the Hermes source tree:
 | `wingtip_lazy/` | Control code that parks idle profiles and brings them back on demand, using Hermes' own parked-profile marker and control commands |
 | `image/` | Dockerfile over the pinned upstream image. Sets two environment variables so the image supervisor accepts more than about 500 profiles |
 | `bench/` | Scripts and results of the memory, CPU and first-reply measurements |
+| `isolation/` | Suite that checks profiles of one process stay apart; the gate for every engine image |
 | `patches/` | Changes to Hermes Agent itself, applied by `image/Dockerfile` |
 
 No file of Hermes Agent is copied into this repository. The only upstream
@@ -83,3 +86,13 @@ A/B/A/B: 466 to 341 ms CPU per serve (-27%), 574 to 466 ms wall.
 
 Round 4 (0042-0057), against rounds 1-3 (30 profiles, 1.5 CPU, 1.5 s mock, interleaved): CPU per message -3 to -11%,
 first load of a profile -30%, idle process CPU -11%; Telegram serve 5 to 1 Bot API calls; WhatsApp bridge 72 to 56 MB per number.
+
+## Isolation patches
+
+Written on branch `wingtip-isolation` (on top of `wingtip-perf`) and checked with `isolation/bin/isolation-gate.sh`,
+which reproduced both gaps on the patched image before and finds none after (Dec 7, 2026).
+
+| Patch | Upstream files touched | Why | Sent upstream? |
+| --- | --- | --- | --- |
+| 0058 | gateway/session_persistence.py | `_owner_key_for_session_id` searched every profile's sessions, so on `/v1/chat/completions` profile B sending an `X-Hermes-Session-Id` profile A had used got A's history in its turn. Under multiplex a turn bound to a profile now adopts only its own profile's key; unscoped background work still sees all | not yet |
+| 0059 | tools/skill_manager_tool.py | The not-found error of `skill_manage` named another profile holding a skill of that name, and its path. Skipped under multiplex, where other profiles are other tenants | not yet |

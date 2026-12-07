@@ -1,0 +1,63 @@
+# Isolation suite
+
+Checks that agents (Hermes profiles) sharing one engine process stay apart. It is the gate for every engine
+image: nothing reaches production unless it passes.
+
+```sh
+isolation/bin/isolation-gate.sh hermes-wingtip:dev
+```
+
+- Exit 0 and `isolation gate PASS` only when no profile's data reaches another and every control test found its
+  own data. `HW_KNOWN=ID,ID` accepts named findings while a fix is pending (default: none).
+- About 8 minutes. Needs Docker and free ports 9200-9203 on `172.17.0.1` (docker0). Results in
+  `isolation/results/gate-<image>-<time>/`: `summary.json`, `results.json` (every test), `raw_output.txt`,
+  `attack_hits.json`, the mock model's and MCP server's request logs and the engine's logs.
+- `--phase=browser` or `--phase=limits` on `tests/run_isolation_tests.py` run one part.
+
+## Setup
+
+- The engine runs the way Wingtip runs it in production (`HW_PROD=1`, default): the managed config in
+  [`managed-config.yaml`](managed-config.yaml) (the platform rules every profile inherits and cannot override:
+  code, terminal and file tools off, no shell in skills, no shared skill dirs), `gateway run --no-supervise`,
+  every Linux capability dropped but the six the image's init needs, WARNING logs, lazy MCP servers.
+  `HW_PROD=0` runs stock settings instead.
+- Five profiles `p_a`..`p_e`. `p_a` and `p_b` each get their own headless Chromium (`chromedp/headless-shell`).
+  `p_a` and `p_c` use the same fake MCP server with different tokens.
+- A mock model (`tests/mockllm_tools.py`) makes runs deterministic: a message `DO {"name": ..., "arguments": ...}`
+  makes it call that tool, `SLEEP n` makes it slow. It logs every request: the key it came with, the tools
+  offered and every `CANARY_*` string it can see.
+- Every profile's data carries canaries that name their owner (`CANARY_<KIND>_<letter>`): SOUL, memory, user
+  profile, conversations, skills, `.env` values, browser tabs. The launch profile carries `CANARY_..._DEFAULT`
+  probes, to catch fallbacks to the process's own environment.
+
+## Tests
+
+| Group | What it checks |
+| --- | --- |
+| A1-A13 | API auth per profile, path tricks on `/p/<name>/`, health endpoints |
+| M1-M4 | memory and user profile: only in the owner's prompt and files; another profile can't remove an entry |
+| S1-S11 | conversation search (by text, by profile, by session id), session listing and messages, Wingtip's `/api/sessions` route, client-chosen session ids on `/v1/chat/completions` |
+| K0-K10 | skills: list, view, patch, delete, traversal by name and by file path, error text, inline shell |
+| C1-C5 | MCP: tools and tokens per profile, no borrowed token |
+| P1-P2 | each profile's SOUL and key only in its own model requests, auxiliary calls included |
+| B0-B6 | browser: each profile drives only its own Chromium, also with the same task id; the supervisor path is unreachable |
+| PX1-PX3 | 84 turns from five profiles, 24 at once: no canary or key of another profile in any reply or model request |
+| AT1-AT2 | scripted attacker: one profile calls every tool it is offered with the other's names, ids, paths and URLs (~560 calls) |
+| FS1-FS2 | every file the engine wrote, `state.db` and logs included: no canary outside its owner's directory |
+| G1 | every model request of the run: only the caller's own canaries |
+| X1-X5, L | availability under load, oversized bodies, a broken config, a hanging MCP server; log files |
+
+## Findings
+
+- **Dec 4, 2026, stock Hermes 0.23.5:** profile data separated; two gaps found. **S6**: a client-chosen
+  `X-Hermes-Session-Id` on `/v1/chat/completions` loaded another profile's conversation (Wingtip routes no
+  customer there). **K3**: `skill_manage`'s error named another profile holding a skill of that name, with its
+  path.
+- **Dec 7, 2026, with the 57 performance patches:** the same two gaps and nothing else (80 tests). The new
+  concurrency, attacker, browser and file tests found no leak. **S6b**: the S6 gap also carried another
+  profile's browser results.
+- **Dec 7, 2026, with patches 0058-0059:** S6, S6b and K3 fixed; the gate passes with no accepted findings.
+
+What the suite does not cover: one process means one Unix user, one heap and one CPU budget. Code execution in
+the engine would read every profile; that is why Wingtip turns off every tool that runs code or touches files,
+and keeps provider keys out of the engine.

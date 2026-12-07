@@ -1,0 +1,38 @@
+From 94d82df83723af99564316175070eb85aa585c1a Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 11:50:15 -0300
+Subject: [PATCH 59/59] wingtip: isolation: skill_manage does not look into
+ other profiles under multiplex
+
+The not-found error named the other profile holding a skill by that name, with its path. In a
+multiplexing process the other profiles are other tenants, so the lookup is skipped there.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tools/skill_manager_tool.py | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/tools/skill_manager_tool.py b/tools/skill_manager_tool.py
+index c9f3c16e95..eb422b48a9 100644
+--- a/tools/skill_manager_tool.py
++++ b/tools/skill_manager_tool.py
+@@ -306,8 +306,15 @@ def _find_skill(name: str) -> Optional[dict[str, Any]]:
+ 
+ def _find_skill_in_other_profiles(name: str) -> list[tuple[str, Path]]:
+     """``(profile, skill_dir)`` pairs for OTHER profiles holding ``name`` (so the not-found
+-    error can explain a wrong-profile mistake). Fail-quiet."""
++    error can explain a wrong-profile mistake). Fail-quiet.
++
++    Empty in a multiplexing process: there the other profiles are other tenants, and naming them
++    (with their paths) would tell one agent which skills and profiles its neighbours have."""
+     matches: list[tuple[str, Path]] = []
++    with suppress(Exception):
++        from agent.secret_scope import is_multiplex_active
++        if is_multiplex_active():
++            return matches
+     try:
+         from hermes_constants import get_default_hermes_root
+         root = get_default_hermes_root()
+-- 
+2.53.0
+

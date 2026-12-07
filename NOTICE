@@ -7,10 +7,10 @@ Copyright (c) 2025 Nous Research, released under the MIT License.
 The full text of that license is in third_party/hermes-agent/LICENSE and
 must stay with any copy or image that contains Hermes Agent.
 
-Container images built from image/Dockerfile contain an unmodified copy of
-Hermes Agent, taken from the upstream image pinned in UPSTREAM, plus the
-files of this repository. If patches/ is not empty, the image contains
-Hermes Agent as modified by exactly those patches.
+Container images built from image/Dockerfile contain Hermes Agent, taken
+from the upstream image pinned in UPSTREAM and modified by exactly the
+patches in patches/ (listed in PATCHES.md), plus the files of this
+repository.
 
 "Hermes", "Hermes Agent" and "Nous Research" are names of Nous Research.
 They are used here only to say what this software works with. This project
