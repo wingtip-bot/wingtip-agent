@@ -15,6 +15,8 @@ ENV S6_PROFILE_GATEWAY_SCANDIR=/tmp/hermes-slots-unwatched
 # @file/@folder/@diff/@url references in a message are expanded against the launch home, which under multiplexing
 # holds every profile's home: off for the process (patch 0064), so a message to one agent can't read another's files.
 ENV HERMES_CONTEXT_REFERENCES=0
+# Cron jobs carry a prompt; no script, monitor script or workdir runs or is read on the host (patch 0065).
+ENV HERMES_CRON_HOST_SCRIPTS=0
 
 # Our patches, applied in order; the build fails if one does not apply. Test files are not in the image.
 COPY patches/ /tmp/wingtip-patches/

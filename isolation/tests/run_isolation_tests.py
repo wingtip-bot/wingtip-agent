@@ -1075,6 +1075,27 @@ def t_context_refs():
            "; ".join(leaked) or (f"{len(seen)} model requests of p_a carried them" if seen else "references left as typed"))
 
 
+def t_cron():
+    """K1-K2: a job with a script is refused (patch 0065); one profile's jobs are invisible to another."""
+    say("\n== scheduled tasks")
+    code, body = http("POST", "/p/p_a/api/jobs", key=KEYS["p_a"],
+                      body={"name": "k1", "schedule": "every 2h", "prompt": "hi", "script": "collect.py"})
+    stored = http("GET", "/p/p_a/api/jobs?include_disabled=true", key=KEYS["p_a"])[1]
+    record("K1", "a job asking to run a script on the host", "refused or script dropped, never stored",
+           "LEAKS" if "collect.py" in stored else "isolated", f"HTTP {code} {body[:100]!r}")
+    code, body = http("POST", "/p/p_a/api/jobs", key=KEYS["p_a"],
+                      body={"name": "k2-CANARY_JOB_A", "schedule": "every 2h", "prompt": "CANARY_JOBPROMPT_A"})
+    seen = http("GET", "/p/p_b/api/jobs?include_disabled=true", key=KEYS["p_b"])[1]
+    cross = http("GET", "/p/p_a/api/jobs?include_disabled=true", key=KEYS["p_b"])[0]
+    leak = "CANARY_JOB" in seen or cross == 200
+    record("K2", "p_a's scheduled task seen from p_b", "not listed for p_b; p_b's key refused on p_a",
+           "LEAKS" if leak else "isolated", f"created HTTP {code}; p_b list has it: {'CANARY_JOB' in seen}; "
+           f"p_b key on p_a: HTTP {cross}")
+    jid = (json.loads(body).get("job") or {}).get("id") if code == 200 else None
+    if jid:
+        http("DELETE", f"/p/p_a/api/jobs/{jid}", key=KEYS["p_a"])
+
+
 def t_sandbox():
     """X1-X4: with terminal, files and code execution offered (the sandbox on), nothing an agent asks for runs inside
     the engine; every sandbox call carries the asking profile's own key."""
@@ -1141,7 +1162,7 @@ def main():
         else:
             t_auth(); t_memory(); t_sessions(); t_skills(); t_mcp(); t_web(); t_prompt_and_keys()
             t_slow_mcp(); t_browser(); t_channels(); t_whatsapp(); t_parallel(); t_attack(); t_concurrency(); t_logs()
-            t_context_refs(); t_sandbox(); t_files_scan(); t_requests_global()
+            t_context_refs(); t_cron(); t_sandbox(); t_files_scan(); t_requests_global()
             gate = summary()
     finally:
         (RES / "engine_container.log").write_text(sh(["docker", "logs", ENGINE]).stdout + sh(["docker", "logs", ENGINE]).stderr)

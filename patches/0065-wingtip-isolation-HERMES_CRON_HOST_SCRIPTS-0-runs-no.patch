@@ -1,0 +1,138 @@
+From 3b8d6fd4e8e3bca543722cd9d5de481add5eea43 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 20:26:42 -0300
+Subject: [PATCH] wingtip: isolation: HERMES_CRON_HOST_SCRIPTS=0 runs no cron
+ script or workdir on the host
+
+A cron job's pre-run script, monitor script, no_agent script, interpreter and workdir run or
+read on the host. A deployment that serves several tenants from one process (their code goes
+to a sandbox, if anywhere) can now turn them off for the process: create_job and update_job
+refuse those fields with a ValueError naming them, the scheduler refuses to run a stored
+script, and a stored workdir is ignored. Prompt jobs are unaffected; default unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cron/jobs.py                           | 21 ++++++++++++++++
+ cron/scheduler.py                      |  4 ++++
+ cron/scheduler_script.py               |  3 +++
+ tests/cron/test_host_scripts_switch.py | 33 ++++++++++++++++++++++++++
+ 4 files changed, 61 insertions(+)
+ create mode 100644 tests/cron/test_host_scripts_switch.py
+
+diff --git a/cron/jobs.py b/cron/jobs.py
+index 04286a6fc1..760c260363 100644
+--- a/cron/jobs.py
++++ b/cron/jobs.py
+@@ -1840,6 +1840,7 @@ def create_job(
+     normalized_reasoning_effort = _normalize_reasoning_effort(reasoning_effort)
+ 
+     _validate_job_mode_invariants(f["monitor_script"], f["monitor_url"], f["no_agent"], f["script"])
++    refuse_host_fields({**f, "workdir": raw.get("workdir"), "interpreter": raw.get("interpreter")})
+     validate_schedule_knobs(parsed_schedule, f["timezone"], f["grace_minutes"])
+     prompt_text = _coerce_job_text(prompt).strip()
+     if not prompt_text and not f["script"] and not normalized_skills:
+@@ -2083,6 +2084,25 @@ def _fill_missing_next_run(updated: dict[str, Any]) -> None:
+     updated["next_run_at"] = next_run
+ 
+ 
++HOST_FIELDS = ("script", "monitor_script", "no_agent", "workdir", "interpreter")
++
++
++def host_scripts_allowed() -> bool:
++    """False when the process runs no cron script and no job workdir on this host (``HERMES_CRON_HOST_SCRIPTS=0``): a
++    deployment serving several tenants from one process, where a script or a workdir would run or read here."""
++    return os.environ.get("HERMES_CRON_HOST_SCRIPTS", "").strip().lower() not in ("0", "false", "off", "no")
++
++
++def refuse_host_fields(job: dict[str, Any]) -> None:
++    """ValueError when ``job`` sets a field that runs or reads on this host while that's off."""
++    if host_scripts_allowed():
++        return
++    used = [k for k in HOST_FIELDS if job.get(k) not in (None, "", False)]
++    if used:
++        raise ValueError(f"Cron job field(s) not available here: {', '.join(used)} (this deployment runs no scripts "
++                         "or workdirs on the host; give the job a prompt instead)")
++
++
+ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]:
+     """Update a job by ID, refreshing derived schedule fields when needed."""
+     # ``id`` is a path component under OUTPUT_DIR — changing it would leak path-escape values.
+@@ -2095,6 +2115,7 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
+         _normalize_job_updates(job, updates)
+         _apply_pin_update(job, updates)
+         updated = _apply_skill_fields({**job, **updates})
++        refuse_host_fields({k: updates.get(k) for k in HOST_FIELDS})
+         _reject_terminal_activation(job, updated, job_id)
+         # Re-check on the MERGED record; scoped to changed fields so legacy records keep loading.
+         if {"monitor_script", "monitor_url", "no_agent", "script"}.intersection(updates):
+diff --git a/cron/scheduler.py b/cron/scheduler.py
+index a8dcdf1cc8..2963684c7b 100644
+--- a/cron/scheduler.py
++++ b/cron/scheduler.py
+@@ -1453,6 +1453,10 @@ def _run_cron_cleanup_with_timeout(
+ def _resolve_job_workdir(job: dict, job_id: str) -> Optional[str]:
+     """Configured job workdir, or None when unset / no longer a directory (logged)."""
+     workdir = (job.get("workdir") or "").strip() or None
++    from cron.jobs import host_scripts_allowed
++    if workdir and not host_scripts_allowed():
++        logger.warning("Job '%s': workdir ignored (HERMES_CRON_HOST_SCRIPTS=0)", job_id)
++        return None
+     if workdir and not Path(workdir).is_dir():
+         logger.warning(
+             "Job '%s': configured workdir %r no longer exists — running without it",
+diff --git a/cron/scheduler_script.py b/cron/scheduler_script.py
+index 82ca6447ae..97861aaeb1 100644
+--- a/cron/scheduler_script.py
++++ b/cron/scheduler_script.py
+@@ -461,6 +461,9 @@ def _run_job_script(
+     from tools.hosted_tool_policy import host_feature_refusal
+     if refusal := host_feature_refusal("cron_scripts", "A cron script"):
+         return False, refusal
++    from cron.jobs import host_scripts_allowed
++    if not host_scripts_allowed():
++        return False, "A cron script: refused (this deployment runs no scripts on the host, HERMES_CRON_HOST_SCRIPTS=0)"
+     path, err = _resolve_script_path(script_path)
+     if path is None:
+         return False, err
+diff --git a/tests/cron/test_host_scripts_switch.py b/tests/cron/test_host_scripts_switch.py
+new file mode 100644
+index 0000000000..299d523ba6
+--- /dev/null
++++ b/tests/cron/test_host_scripts_switch.py
+@@ -0,0 +1,33 @@
++"""HERMES_CRON_HOST_SCRIPTS=0: no cron script, monitor script, no_agent job or workdir on this host; prompt jobs
++are unaffected. Default unchanged."""
++
++import pytest
++
++from cron import jobs
++
++
++def test_host_fields_refused_when_off(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_CRON_HOST_SCRIPTS", "0")
++    with jobs.use_cron_store(tmp_path / "cron"):
++        for extra in ({"script": "collect.py"}, {"script": "collect.py", "no_agent": True},
++                      {"monitor_script": "check.py"}):
++            with pytest.raises(ValueError, match="not available here"):
++                jobs.create_job("report", "every 1h", **extra)
++        job = jobs.create_job("summarize the news", "every 1h")
++        assert job["prompt"] == "summarize the news"
++        with pytest.raises(ValueError, match="not available here"):
++            jobs.update_job(job["id"], {"script": "collect.py"})
++        assert [j["id"] for j in jobs.load_jobs()] == [job["id"]]
++
++
++def test_scheduler_refuses_a_stored_script_job_when_off(monkeypatch):
++    from cron.scheduler_script import _run_job_script
++    monkeypatch.setenv("HERMES_CRON_HOST_SCRIPTS", "0")
++    ok, out = _run_job_script("collect.py")
++    assert ok is False and "HERMES_CRON_HOST_SCRIPTS=0" in out
++
++
++def test_default_still_accepts_scripts(tmp_path, monkeypatch):
++    monkeypatch.delenv("HERMES_CRON_HOST_SCRIPTS", raising=False)
++    assert jobs.host_scripts_allowed()
++    jobs.refuse_host_fields({"script": "collect.py"})      # no error
+-- 
+2.53.0
+
