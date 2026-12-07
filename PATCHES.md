@@ -2,7 +2,7 @@
 
 The rule of this repository is to change Hermes Agent as little as possible.
 
-## Current state: 61 patches (55 performance, 3 isolation, 3 platform)
+## Current state
 
 Hermes Agent runs from the upstream image pinned in [`UPSTREAM`](UPSTREAM)
 plus the patches in `patches/`, which only make one gateway process cheaper to

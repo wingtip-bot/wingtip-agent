@@ -35,7 +35,7 @@ and the public internet. The browser tool drives a Chromium in a separate contai
 
 ## The patches
 
-61 patches, listed with the files they touch, the reason and their upstream status in
+Every patch is listed with the files they touch, the reason and their upstream status in
 [`PATCHES.md`](PATCHES.md). In short:
 
 | Patches | What they do |
