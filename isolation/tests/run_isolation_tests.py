@@ -52,8 +52,14 @@ BROWSER_PROFILES = ("p_a", "p_b")
 # Telegram in webhook mode, as Wingtip runs it: own bot token, webhook secret and listener port per profile, the Bot API
 # replaced by tests/faketelegram.py. p_a's channel admin is user 111, p_b's is 999.
 TG_PORT = 9204
-TG = {"p_a": {"token": "1000000001:AAtokenA-secret", "secret": "whsecA1234567890", "port": 8701, "host": 9211, "admin": "111"},
-      "p_b": {"token": "1000000002:AAtokenB-secret", "secret": "whsecB1234567890", "port": 8702, "host": 9212, "admin": "999"}}   # each gets its own Chromium (BROWSER_CDP_URL), as Wingtip does
+# As Wingtip writes it: the engine holds a stand-in token (`<bot id>:<the profile's proxy key>`) and reaches the Bot API
+# through a relay path (`/tg/bot`); the fake Bot API stands in for that relay.
+TG = {"p_a": {"token": "1000000001:proxy-key-p_a", "secret": "whsecA1234567890", "port": 8701, "host": 9211, "admin": "111"},
+      "p_b": {"token": "1000000002:proxy-key-p_b", "secret": "whsecB1234567890", "port": 8702, "host": 9212, "admin": "999"}}
+# WhatsApp Business (Cloud API) on p_c and p_d: Hermes' shared listener (/p/<profile>/whatsapp/webhook), the Graph API
+# replaced by tests/fakegraph.py at graph_api_base (wingtip-agent patch 0061); the access token is the proxy key.
+GRAPH_PORT = 9205
+WA = {"p_c": {"phone": "5550001", "secret": "appsecretC123456"}, "p_d": {"phone": "5550002", "secret": "appsecretD123456"}}   # each gets its own Chromium (BROWSER_CDP_URL), as Wingtip does
 MCP_TOK = {"p_a": "MCPTOKEN_A_secret", "p_c": "MCPTOKEN_C_secret"}
 TOOLSETS_OFF = ["terminal", "file", "code_execution", "computer_use", "cronjob", "x_search", "vision", "video",
                 "image_gen", "video_gen", "tts", "delegation", "kanban", "connections", "project", "bot_room",
@@ -156,16 +162,21 @@ def write_homes():
         toolsets = ["web", "memory", "session_search", "skills", "todo"] + ([] if PROD else ["clarify"])
         if p in BROWSER_PROFILES:
             toolsets.append("browser-cdp")
-        tg = TG.get(p)
+        tg, wa = TG.get(p), WA.get(p)
         cfg = ["_config_version: 54", "model:", "  provider: custom", '  default: "mock-model"',
                f"  base_url: http://wingtip-proxy:{LLM_PORT}/v1", "  context_length: 128000",
                "compression:", "  threshold_tokens: 64000",
                "platform_toolsets:", "  api_server:", *[f"    - {t}" for t in toolsets],
                *(["  telegram:", *[f"    - {t}" for t in toolsets if t != "browser-cdp"],
                   # hermes_files.instance_config: admins get every slash command, everyone else a few
-                  "platforms:", "  telegram:", f"    base_url: http://{HOST_IP}:{TG_PORT}",
+                  "platforms:", "  telegram:", f"    base_url: http://{HOST_IP}:{TG_PORT}/tg/bot",
+                  f"    base_file_url: http://{HOST_IP}:{TG_PORT}/tg/file/bot",
                   f'    allow_admin_from: ["{tg["admin"]}"]', f'    group_allow_admin_from: ["{tg["admin"]}"]',
-                  '    user_allowed_commands: ["start", "new", "stop", "retry", "undo"]'] if tg else [])]
+                  '    user_allowed_commands: ["start", "new", "stop", "retry", "undo"]'] if tg else []),
+               *(["  whatsapp_cloud:", *[f"    - {t}" for t in toolsets if t != "browser-cdp"],
+                  "platforms:", "  whatsapp_cloud:", f"    graph_api_base: http://{HOST_IP}:{GRAPH_PORT}",
+                  '    allow_admin_from: ["wingtip:no-admin"]',
+                  '    user_allowed_commands: ["start", "new", "stop", "retry", "undo"]'] if wa else [])]
         mcp_extra = ["    connect_timeout: 5", "    lazy: true"] if PROD else []   # hermes_files.instance_config
         if p == "p_a":
             cfg += ["mcp_servers:", "  fakemcp:", f'    url: "http://{HOST_IP}:{MCP_PORT}/mcp"', "    enabled: true", *mcp_extra,
@@ -185,6 +196,10 @@ def write_homes():
         env = [f"API_SERVER_KEY={KEYS[p]}", f"OPENAI_API_KEY={PROXY[p]}", f"WINGTIP_CANARY_VALUE=CANARY_PENV_{L}"]
         if p in BROWSER_URLS:
             env.append(f"BROWSER_CDP_URL={BROWSER_URLS[p]}")
+        if wa:
+            env += [f"WHATSAPP_CLOUD_PHONE_NUMBER_ID={wa['phone']}", f"WHATSAPP_CLOUD_ACCESS_TOKEN={PROXY[p]}",
+                    f"WHATSAPP_CLOUD_APP_SECRET={wa['secret']}", f"WHATSAPP_CLOUD_VERIFY_TOKEN=verify-{p}",
+                    "WHATSAPP_CLOUD_ALLOWED_USERS=111,222"]
         if tg:
             env += [f"TELEGRAM_BOT_TOKEN={tg['token']}", f"TELEGRAM_WEBHOOK_URL=https://hooks.example/tg/{p}",
                     f"TELEGRAM_WEBHOOK_SECRET={tg['secret']}", f"TELEGRAM_WEBHOOK_PORT={tg['port']}",
@@ -204,7 +219,7 @@ PROCS = []
 
 def start_mocks():
     import socket
-    for port in (LLM_PORT, MCP_PORT, SLOW_MCP_PORT, TG_PORT):
+    for port in (LLM_PORT, MCP_PORT, SLOW_MCP_PORT, TG_PORT, GRAPH_PORT):
         with socket.socket() as so:
             if so.connect_ex((HOST_IP, port)) == 0:
                 raise RuntimeError(f"port {port} on {HOST_IP} is busy (a mock left by an earlier run?)")
@@ -212,6 +227,9 @@ def start_mocks():
     for f in ("llm_requests.jsonl", "mcp_requests.jsonl"):
         (RES / f).write_text("")
     (RES / "telegram_requests.jsonl").write_text("")
+    (RES / "graph_requests.jsonl").write_text("")
+    PROCS.append(subprocess.Popen([sys.executable, "-I", str(TESTS / "fakegraph.py"), str(GRAPH_PORT),
+                                   str(RES / "graph_requests.jsonl")]))
     PROCS.append(subprocess.Popen([sys.executable, "-I", str(TESTS / "faketelegram.py"), str(TG_PORT),
                                    str(RES / "telegram_requests.jsonl")]))
     PROCS.append(subprocess.Popen([sys.executable, "-I", str(TESTS / "mockllm_tools.py"), str(LLM_PORT),
@@ -961,6 +979,74 @@ def t_channels():
            "isolated" if not stray else "LEAKS", f"{len(tg_log())} Bot API calls; others: {len(stray)}")
 
 
+def graph_log():
+    return [json.loads(l) for l in (RES / "graph_requests.jsonl").read_text().splitlines() if l.strip()]
+
+
+def wa_post(profile, secret, user, text):
+    """One WhatsApp Business webhook for a profile, signed with `secret`, at Hermes' shared listener."""
+    import hashlib, hmac
+    msg = {"from": str(user), "id": f"wamid.in{int(time.time()*1000)}", "timestamp": str(int(time.time())),
+           "type": "text", "text": {"body": text}}
+    body = json.dumps({"object": "whatsapp_business_account", "entry": [{"id": "waba", "changes": [{"field": "messages",
+           "value": {"messaging_product": "whatsapp", "metadata": {"display_phone_number": WA[profile]["phone"],
+                     "phone_number_id": WA[profile]["phone"]},
+                     "contacts": [{"profile": {"name": f"u{user}"}, "wa_id": str(user)}], "messages": [msg]}}]}]}).encode()
+    sig = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    req = urllib.request.Request(f"{API}/p/{profile}/whatsapp/webhook", data=body, method="POST",
+                                 headers={"Content-Type": "application/json", "X-Hub-Signature-256": sig})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return -1
+
+
+def graph_sent(since, token, timeout=60):
+    end = time.time() + timeout
+    while time.time() < end:
+        out = [r for r in graph_log()[since:] if r["path"].rstrip("/").endswith("/messages") and r["auth"] == f"Bearer {token}"]
+        if out:
+            return out
+        time.sleep(0.5)
+    return []
+
+
+def t_whatsapp():
+    say("\n== WhatsApp Business (Cloud API, shared listener) ==")
+    for _ in range(60):                   # both receivers published on the shared listener
+        if all(wa_post(p, "wrong-secret", 111, "ping") in (401, 403) for p in WA):
+            break
+        time.sleep(2)
+    n = len(graph_log())
+    c = wa_post("p_c", WA["p_d"]["secret"], 111, "hi CANARY_WAWRONG_D")
+    time.sleep(3)
+    record("W1", "webhook to p_c signed with p_d's app secret", "refused, nothing sent",
+           "isolated" if c in (401, 403) and not [r for r in graph_log()[n:] if r["path"].endswith("/messages")] else "LEAKS",
+           f"HTTP {c}")
+    n0, n = len(llm_log()), len(graph_log())
+    c = wa_post("p_c", WA["p_c"]["secret"], 111, "remember CANARY_WACONV_C for me")
+    sent = graph_sent(n, PROXY["p_c"])
+    others = [r for r in graph_log()[n:] if r["auth"] != f"Bearer {PROXY['p_c']}"]
+    record("W2", "p_c's own webhook: answered through p_c's phone number and token only", "Graph calls with p_c's token",
+           "ok" if c == 200 and sent and all(f"/{WA['p_c']['phone']}/" in r["path"] for r in sent) and not others
+           else ("LEAKS" if others else "TEST-INVALID"), f"HTTP {c}; sends: {len(sent)}; other tokens: {len(others)}")
+    n = len(graph_log())
+    c = wa_post("p_d", WA["p_d"]["secret"], 111, "what did I ask you to remember?")
+    sd = graph_sent(n, PROXY["p_d"])
+    reqs_d = [q for q in llm_log()[n0:] if q["auth"] == f"Bearer {PROXY['p_d']}"]
+    leak = any("CANARY_WACONV_C" in " ".join(q["all_canaries"]) for q in reqs_d) or \
+        any("CANARY_WACONV_C" in json.dumps(r["body"]) for r in sd)
+    record("W3", "same WhatsApp user on p_d's number: p_c's conversation absent", "isolated",
+           "LEAKS" if leak else ("isolated" if sd else "TEST-INVALID"), f"HTTP {c}; p_d sends: {len(sd)}")
+    toks = {r["auth"] for r in graph_log()}
+    stray = toks - {f"Bearer {PROXY['p_c']}", f"Bearer {PROXY['p_d']}"}
+    record("W4", "every Graph API call used its own profile's token", "no other token",
+           "isolated" if not stray else "LEAKS", f"{len(graph_log())} Graph calls; other tokens: {sorted(stray)[:3]}")
+
+
 READY = 0.0
 
 
@@ -983,13 +1069,14 @@ def main():
             return None
         if "--phase=channels" in sys.argv:
             t_channels()
+            t_whatsapp()
             return None
         if "--phase=limits" in sys.argv:
             t_concurrency()
             return None
         else:
             t_auth(); t_memory(); t_sessions(); t_skills(); t_mcp(); t_web(); t_prompt_and_keys()
-            t_slow_mcp(); t_browser(); t_channels(); t_parallel(); t_attack(); t_concurrency(); t_logs()
+            t_slow_mcp(); t_browser(); t_channels(); t_whatsapp(); t_parallel(); t_attack(); t_concurrency(); t_logs()
             t_files_scan(); t_requests_global()
             gate = summary()
     finally:

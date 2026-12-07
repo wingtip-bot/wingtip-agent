@@ -9,7 +9,7 @@ from urllib.parse import parse_qs
 
 PORT, LOGFILE = int(sys.argv[1]), sys.argv[2]
 LOCK = threading.Lock()
-PATH = re.compile(r"^/(?:file/)?bot([^/]+)/([A-Za-z]+)")
+PATH = re.compile(r"^(?:/tg)?/(?:file/)?bot([^/]+)/([A-Za-z]+)")   # /tg: the prefix Wingtip's relay uses
 
 
 class H(BaseHTTPRequestHandler):

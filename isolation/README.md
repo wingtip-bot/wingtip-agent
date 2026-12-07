@@ -9,10 +9,10 @@ isolation/bin/isolation-gate.sh hermes-wingtip:dev
 
 - Exit 0 and `isolation gate PASS` only when no profile's data reaches another and every control test found its
   own data. `HW_KNOWN=ID,ID` accepts named findings while a fix is pending (default: none).
-- About 8 minutes. Needs Docker and free ports 9200-9204 on `172.17.0.1` (docker0) and 9211-9212 on 127.0.0.1. Results in
+- About 8 minutes. Needs Docker and free ports 9200-9205 on `172.17.0.1` (docker0) and 9211-9212 on 127.0.0.1. Results in
   `isolation/results/gate-<image>-<time>/`: `summary.json`, `results.json` (every test), `raw_output.txt`,
   `attack_hits.json`, the mock model's and MCP server's request logs and the engine's logs.
-- `--phase=browser`, `--phase=channels` or `--phase=limits` on `tests/run_isolation_tests.py` run one part.
+- `--phase=browser`, `--phase=channels` (Telegram and WhatsApp) or `--phase=limits` on `tests/run_isolation_tests.py` run one part.
 
 ## Setup
 
@@ -41,6 +41,7 @@ isolation/bin/isolation-gate.sh hermes-wingtip:dev
 | C1-C5 | MCP: tools and tokens per profile, no borrowed token |
 | P1-P2 | each profile's SOUL and key only in its own model requests, auxiliary calls included |
 | B0-B6 | browser: each profile drives only its own Chromium, also with the same task id; the supervisor path is unreachable |
+| W1-W4 | WhatsApp Business (Cloud API) on Hermes' shared listener, one number per profile against a fake Graph API (`tests/fakegraph.py`, via patch 0061): a webhook signed with another profile's app secret is refused, a reply leaves only through the profile's own number and token, the same user on another number doesn't carry the conversation over, no Graph call uses another profile's token |
 | T1-T5 | Telegram in webhook mode, one bot per profile against a fake Bot API (`tests/faketelegram.py`): an update with another profile's secret is refused, a reply leaves only through the profile's own bot, the same Telegram user on another profile's bot doesn't carry the conversation over, channel admins are per profile, no Bot API call uses another profile's token |
 | PX1-PX3 | 84 turns from five profiles, 24 at once: no canary or key of another profile in any reply or model request |
 | AT1-AT2 | scripted attacker: one profile calls every tool it is offered with the other's names, ids, paths and URLs (~560 calls) |
@@ -60,8 +61,9 @@ isolation/bin/isolation-gate.sh hermes-wingtip:dev
 - **Dec 7, 2026, with patches 0058-0059:** S6, S6b and K3 fixed; the gate passes with no accepted findings.
 - **Dec 7, 2026, channels:** Telegram in webhook mode added (T1-T5): no leak. The file scan found each profile's channel replies in the gateway's delivery queue, in the launch profile's `state.db` (FS3): engine-side bookkeeping tagged with the owner and pruned after 7 days, not readable by any agent, but customer content outside the agent's own home. Gate: 86 tests, 0 leaks.
 - **Dec 7, 2026, patch 0060:** a settled delivery keeps only a digest, and the freed bytes are zeroed (`secure_delete`): FS3 and the raw file scan find nothing. Gate on the 60-patch image: 86 tests, 0 leaks. Old page copies can stay in the store's write-ahead log until later writes reuse it.
+- **Dec 7, 2026, WhatsApp Business and relayed channel tokens (patch 0061):** W1-W4 added; Telegram and WhatsApp run with stand-in tokens through relay paths, as in production. Gate on the 61-patch image: 90 tests, 0 leaks.
 
-Channels not covered yet: WhatsApp Business (its Graph API URL is fixed in Hermes, so it can't be pointed at a fake) and socket channels (Discord, Slack).
+Channels not covered yet: socket channels (Discord, Slack). Telegram and WhatsApp Business run the way Wingtip configures them: the engine holds stand-in tokens (`<bot id>:<proxy key>`, the proxy key) and reaches the platforms through relay paths.
 
 What the suite does not cover: one process means one Unix user, one heap and one CPU budget. Code execution in
 the engine would read every profile; that is why Wingtip turns off every tool that runs code or touches files,

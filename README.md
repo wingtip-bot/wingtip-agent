@@ -34,7 +34,7 @@ and the public internet. The browser tool drives a Chromium in a separate contai
 
 ## The patches
 
-60 patches, listed with the files they touch, the reason and their upstream status in
+61 patches, listed with the files they touch, the reason and their upstream status in
 [`PATCHES.md`](PATCHES.md). In short:
 
 | Patches | What they do |
@@ -45,6 +45,7 @@ and the public internet. The browser tool drives a Chromium in a separate contai
 | 0058 | Isolation: on `/v1/chat/completions` a client-chosen session id could load another profile's conversation, because session ownership was looked up across every profile. A turn now adopts only its own profile's sessions. |
 | 0059 | Isolation: `skill_manage`'s not-found error named another profile that had a skill of that name, with its path. Not under multiplexing. |
 | 0060 | Isolation: the gateway's delivery ledger, shared by all profiles, kept each channel reply's text for 7 days after delivery. A settled reply now leaves only a digest. |
+| 0061 | WhatsApp Business: the Graph API base comes from config, so the access token can stay with a relay outside the engine (as Wingtip does for Telegram with Hermes' own `base_url`). |
 
 Sent upstream so far, all open: [#164528](https://github.com/NousResearch/hermes-agent/pull/164528) (SQLite read
 pool), [#164529](https://github.com/NousResearch/hermes-agent/pull/164529) (config),
@@ -76,7 +77,7 @@ dropped capabilities) and five agents with unique canary strings in their memory
   separation and logs one by one;
 - greps every file the engine wrote (`state.db`, logs, memories, `/tmp`) for canaries out of place.
 
-It exits 0 only when nothing leaks and every control test found its own data. Details and the history of
+It exits 0 only when nothing leaks and every control test found its own data (latest: 90 tests, 0 leaks, Dec 7, 2026). Details and the history of
 findings: [`isolation/README.md`](isolation/README.md).
 
 ## Layout

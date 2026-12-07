@@ -1,0 +1,95 @@
+From 21c29584849a6fa2083d28246bbf2e6807334b29 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 14:53:19 -0300
+Subject: [PATCH] wingtip: platform: read the WhatsApp Cloud Graph API base
+ from the platform config
+
+GRAPH_API_BASE was fixed to Meta's host, so a deployment that keeps the access
+token out of the agent process (a relay that adds it) or a local test double
+couldn't point the adapter elsewhere. platforms.whatsapp_cloud.graph_api_base
+(extra) now sets the base for sends, uploads and media metadata; unset, it is
+Meta's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/whatsapp_cloud/adapter.py   |  6 ++--
+ .../gateway/test_whatsapp_cloud_graph_base.py | 36 +++++++++++++++++++
+ 2 files changed, 40 insertions(+), 2 deletions(-)
+ create mode 100644 tests/gateway/test_whatsapp_cloud_graph_base.py
+
+diff --git a/plugins/platforms/whatsapp_cloud/adapter.py b/plugins/platforms/whatsapp_cloud/adapter.py
+index 484494b91d..3a60452a78 100644
+--- a/plugins/platforms/whatsapp_cloud/adapter.py
++++ b/plugins/platforms/whatsapp_cloud/adapter.py
+@@ -188,6 +188,8 @@ class WhatsAppCloudAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
+         self._webhook_path: str = self._normalize_path(extra.get("webhook_path", DEFAULT_WEBHOOK_PATH))
+         self._health_path: str = self._normalize_path(extra.get("health_path", "/health"))
+         self._api_version: str = str(extra.get("api_version", DEFAULT_API_VERSION))
++        # A Graph API base other than Meta's (a relay that holds the access token, a local test double). Unset: Meta's.
++        self._graph_base: str = str(extra.get("graph_api_base") or GRAPH_API_BASE).rstrip("/")
+         # Behavior-mixin contract attributes. WHATSAPP_CLOUD_* env vars take precedence so
+         # both adapters can run in parallel with independent policies; shared WHATSAPP_*
+         # names remain the fallback. Allowlist: config, then legacy ALLOW_FROM, then ALLOWED_USERS.
+@@ -232,7 +234,7 @@ class WhatsAppCloudAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
+ 
+     def _graph_url(self, path: str) -> str:
+         """Build a Graph API URL for this adapter's phone-number scope."""
+-        return f"{GRAPH_API_BASE}/{self._api_version}/{self._phone_number_id}/{path.removeprefix('/')}"
++        return f"{self._graph_base}/{self._api_version}/{self._phone_number_id}/{path.removeprefix('/')}"
+ 
+     def _auth_headers(self, *, json_body: bool = True) -> dict[str, str]:
+         headers = {"Authorization": f"Bearer {self._access_token}"}
+@@ -700,7 +702,7 @@ class WhatsAppCloudAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
+             logger.warning("[whatsapp_cloud] refusing malformed media id %r", media_id[:64])
+             return None, None
+         headers = self._auth_headers(json_body=False)
+-        meta_resp = await self._graph_get(f"{GRAPH_API_BASE}/{self._api_version}/{media_id}", headers, "metadata", media_id)
++        meta_resp = await self._graph_get(f"{self._graph_base}/{self._api_version}/{media_id}", headers, "metadata", media_id)
+         if meta_resp is None:
+             return None, None
+         try:
+diff --git a/tests/gateway/test_whatsapp_cloud_graph_base.py b/tests/gateway/test_whatsapp_cloud_graph_base.py
+new file mode 100644
+index 0000000000..f8dbf272d6
+--- /dev/null
++++ b/tests/gateway/test_whatsapp_cloud_graph_base.py
+@@ -0,0 +1,36 @@
++"""``graph_api_base`` points the WhatsApp Cloud adapter at another Graph API host (a relay that holds the access token,
++or a local test double) for sends, uploads and media metadata. Unset, it is Meta's."""
++
++from __future__ import annotations
++
++from unittest.mock import MagicMock
++
++import pytest
++
++from tests.gateway.test_whatsapp_cloud_allowed_users import _build_adapter
++
++
++def test_default_graph_base_is_meta(monkeypatch):
++    adapter = _build_adapter(monkeypatch, {})
++    assert adapter._graph_url("messages").startswith("https://graph.facebook.com/")
++
++
++def test_configured_graph_base_is_used_for_sends(monkeypatch):
++    adapter = _build_adapter(monkeypatch, {}, extra={"graph_api_base": "http://relay.local:8710/wa/"})
++    url = adapter._graph_url("messages")
++    assert url.startswith("http://relay.local:8710/wa/") and url.endswith("/1234567890/messages")
++    assert "//wa//" not in url
++
++
++@pytest.mark.asyncio
++async def test_configured_graph_base_is_used_for_media_metadata(monkeypatch):
++    adapter = _build_adapter(monkeypatch, {}, extra={"graph_api_base": "http://relay.local:8710/wa"})
++    seen = []
++
++    async def fake_get(url, headers, what, media_id):
++        seen.append(url)
++        return None
++    adapter._http_client = MagicMock()
++    monkeypatch.setattr(adapter, "_graph_get", fake_get)
++    assert await adapter._download_media_to_cache("abc123") == (None, None)
++    assert seen and seen[0].startswith("http://relay.local:8710/wa/") and seen[0].endswith("/abc123")
+-- 
+2.53.0
+
