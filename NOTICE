@@ -12,6 +12,13 @@ from the upstream image pinned in UPSTREAM and modified by exactly the
 patches in patches/ (listed in PATCHES.md), plus the files of this
 repository.
 
+The images also bundle the Sprites terminal backend for Hermes Agent
+(https://github.com/NousResearch/hermes-plugin-sprites, commit 3cdcff1),
+authored by Kyle McLaren and Nous Research and released under the MIT
+License (as its README states), in third_party/hermes-plugin-sprites,
+modified by the one change in plugin-patches/; and the sprites-py and
+client-signals Python packages (MIT), installed unmodified.
+
 "Hermes", "Hermes Agent" and "Nous Research" are names of Nous Research.
 They are used here only to say what this software works with. This project
 is not affiliated with, sponsored by or endorsed by Nous Research.

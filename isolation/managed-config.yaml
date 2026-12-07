@@ -2,9 +2,6 @@
 agent:
   max_turns: 30
   disabled_toolsets:
-    - terminal
-    - file
-    - code_execution
     - computer_use
     - cronjob
     - x_search
@@ -48,3 +45,13 @@ tools:
 auxiliary:
   title_generation:
     model_upgrade_enabled: false
+terminal:
+  backend: sprites
+  container_persistent: true
+plugins:
+  enabled:
+    - sprites
+  entries:
+    sprites:
+      settings:
+        scope: instance

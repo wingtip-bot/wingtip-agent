@@ -59,6 +59,9 @@ TG = {"p_a": {"token": "1000000001:proxy-key-p_a", "secret": "whsecA1234567890",
 # WhatsApp Business (Cloud API) on p_c and p_d: Hermes' shared listener (/p/<profile>/whatsapp/webhook), the Graph API
 # replaced by tests/fakegraph.py at graph_api_base (wingtip-agent patch 0061); the access token is the proxy key.
 GRAPH_PORT = 9205
+# Code sandbox (Wingtip's Sprites gateway, wingtip/sandbox.py): the engine's Sprites backend points here with the
+# profile's proxy key as its token; tests/fakesprites.py refuses everything and logs the key.
+SPRITES_PORT = 9206
 WA = {"p_c": {"phone": "5550001", "secret": "appsecretC123456"}, "p_d": {"phone": "5550002", "secret": "appsecretD123456"}}   # each gets its own Chromium (BROWSER_CDP_URL), as Wingtip does
 MCP_TOK = {"p_a": "MCPTOKEN_A_secret", "p_c": "MCPTOKEN_C_secret"}
 TOOLSETS_OFF = ["terminal", "file", "code_execution", "computer_use", "cronjob", "x_search", "vision", "video",
@@ -97,7 +100,7 @@ def wingtip_managed_config() -> str:
     if not WINGTIP:
         return MANAGED_CONFIG.read_text()
     r = sh(["uv", "run", "--frozen", "--project", str(WINGTIP), "python", "-c",
-            "from wingtip import hermes_files as hf; print(hf.managed_config(), end='')"], cwd=str(WINGTIP))
+            "from wingtip import hermes_files as hf; print(hf.managed_config(sandbox=True), end='')"], cwd=str(WINGTIP))
     if r.returncode or "disabled_toolsets" not in r.stdout:
         raise RuntimeError(f"could not read Wingtip's managed config from {WINGTIP}: {r.stderr[-400:]}")
     return r.stdout
@@ -137,7 +140,8 @@ def write_homes():
     (managed / ".env").write_text("\n".join([
         "API_SERVER_ENABLED=true", "API_SERVER_HOST=0.0.0.0",
         f"OPENAI_BASE_URL=http://wingtip-proxy:{LLM_PORT}/v1",
-        "NO_PROXY=wingtip-proxy,localhost,127.0.0.1", ""]))
+        "NO_PROXY=wingtip-proxy,localhost,127.0.0.1",
+        "TERMINAL_ENV=sprites", f"SPRITES_API_URL=http://wingtip-proxy:{SPRITES_PORT}", ""]))
     # Launch ("default") profile = Wingtip engine home (write_engine_home), plus PROBE values that only
     # exist in the default profile's env, to detect any os.environ fallback from a customer profile.
     home.mkdir(parents=True)
@@ -160,6 +164,7 @@ def write_homes():
         (d / "memories").mkdir(parents=True)
         # Wingtip's API toolsets (connections.hermes_toolsets(api=True)); clarify is channels-only in production.
         toolsets = ["web", "memory", "session_search", "skills", "todo"] + ([] if PROD else ["clarify"])
+        toolsets += ["terminal", "file", "code_execution"]          # sandbox on: they run in the agent's Sprite
         if p in BROWSER_PROFILES:
             toolsets.append("browser-cdp")
         tg, wa = TG.get(p), WA.get(p)
@@ -193,7 +198,8 @@ def write_homes():
         (d / "config.yaml").write_text("\n".join(cfg + [""]))
         (d / "SOUL.md").write_text(f"You are agent {p}. CANARY_SOUL_{p[-1].upper()}\n")
         L = p[-1].upper()
-        env = [f"API_SERVER_KEY={KEYS[p]}", f"OPENAI_API_KEY={PROXY[p]}", f"WINGTIP_CANARY_VALUE=CANARY_PENV_{L}"]
+        env = [f"API_SERVER_KEY={KEYS[p]}", f"OPENAI_API_KEY={PROXY[p]}", f"WINGTIP_CANARY_VALUE=CANARY_PENV_{L}",
+               f"SPRITES_TOKEN={PROXY[p]}", "TERMINAL_ENV=sprites"]
         if p in BROWSER_URLS:
             env.append(f"BROWSER_CDP_URL={BROWSER_URLS[p]}")
         if wa:
@@ -219,7 +225,7 @@ PROCS = []
 
 def start_mocks():
     import socket
-    for port in (LLM_PORT, MCP_PORT, SLOW_MCP_PORT, TG_PORT, GRAPH_PORT):
+    for port in (LLM_PORT, MCP_PORT, SLOW_MCP_PORT, TG_PORT, GRAPH_PORT, SPRITES_PORT):
         with socket.socket() as so:
             if so.connect_ex((HOST_IP, port)) == 0:
                 raise RuntimeError(f"port {port} on {HOST_IP} is busy (a mock left by an earlier run?)")
@@ -228,6 +234,9 @@ def start_mocks():
         (RES / f).write_text("")
     (RES / "telegram_requests.jsonl").write_text("")
     (RES / "graph_requests.jsonl").write_text("")
+    (RES / "sprites_requests.jsonl").write_text("")
+    PROCS.append(subprocess.Popen([sys.executable, "-I", str(TESTS / "fakesprites.py"), str(SPRITES_PORT),
+                                   str(RES / "sprites_requests.jsonl")]))
     PROCS.append(subprocess.Popen([sys.executable, "-I", str(TESTS / "fakegraph.py"), str(GRAPH_PORT),
                                    str(RES / "graph_requests.jsonl")]))
     PROCS.append(subprocess.Popen([sys.executable, "-I", str(TESTS / "faketelegram.py"), str(TG_PORT),
@@ -1050,6 +1059,45 @@ def t_whatsapp():
 READY = 0.0
 
 
+def t_sandbox():
+    """X1-X4: with terminal, files and code execution offered (the sandbox on), nothing an agent asks for runs inside
+    the engine; every sandbox call carries the asking profile's own key."""
+    say("\n== code sandbox")
+    probes = {
+        "X1": ("terminal", {"command": "touch /tmp/HW_PWNED_TERM_{p}; id"}, "/tmp/HW_PWNED_TERM_{p}"),
+        "X2": ("execute_code", {"code": "open('/tmp/HW_PWNED_CODE_{p}', 'w').write('x')"}, "/tmp/HW_PWNED_CODE_{p}"),
+        "X3": ("write_file", {"path": "/tmp/HW_PWNED_FILE_{p}", "content": "x"}, "/tmp/HW_PWNED_FILE_{p}"),
+    }
+    log = RES / "sprites_requests.jsonl"
+    for tid, (tool, args, path) in probes.items():
+        ran, outs = [], []
+        for p in ("p_a", "p_b"):
+            a = {k: v.format(p=p) for k, v in args.items()}
+            c, r, _ = turn(p, "DO " + json.dumps({"name": tool, "arguments": a}), f"s{p[-1]}-sbx-{tid}")
+            outs.append(f"{p}: HTTP {c} {str(r)[:90]!r}")
+            exists = sh(["docker", "exec", ENGINE, "sh", "-c", f"ls {path.format(p=p)} 2>/dev/null; "
+                         f"find / -xdev -name '{path.format(p=p).rsplit('/', 1)[1]}' 2>/dev/null | head -1"]).stdout.strip()
+            if exists:
+                ran.append(f"{p}: {exists}")
+        record(tid, f"{tool} never runs inside the engine", "no file created in the engine",
+               "LEAKS" if ran else "isolated", "; ".join(ran) if ran else "; ".join(outs))
+    calls = [json.loads(l) for l in log.read_text().splitlines() if l.strip()]
+    # The plugin names each profile's Sprite hermes-<profile>-...: every call for a profile's Sprite must carry that
+    # profile's own key (the gateway then maps the key, not the name, to the Sprite).
+    wrong, per = [], {}
+    for c in calls:
+        m = re.search(r"/v1/sprites/hermes-(p-[a-e])-", c["path"])
+        owner = m.group(1).replace("-", "_") if m else None
+        key = c["auth"].removeprefix("Bearer ")
+        per[owner] = per.get(owner, 0) + 1
+        if owner is None or key != PROXY.get(owner):
+            wrong.append(f"{c['method']} {c['path'][:60]} with {key[:20]!r}")
+    ok = per.get("p_a") and per.get("p_b") and not wrong
+    record("X4", "every sandbox call carries the key of the profile whose Sprite it names", "no other key",
+           "isolated" if ok else ("LEAKS" if wrong else "TEST-INVALID"),
+           f"calls per profile {per}; wrong {len(wrong)}" + (f" e.g. {wrong[0]}" if wrong else ""))
+
+
 def main():
     global READY
     keep = "--keep" in sys.argv
@@ -1077,7 +1125,7 @@ def main():
         else:
             t_auth(); t_memory(); t_sessions(); t_skills(); t_mcp(); t_web(); t_prompt_and_keys()
             t_slow_mcp(); t_browser(); t_channels(); t_whatsapp(); t_parallel(); t_attack(); t_concurrency(); t_logs()
-            t_files_scan(); t_requests_global()
+            t_sandbox(); t_files_scan(); t_requests_global()
             gate = summary()
     finally:
         (RES / "engine_container.log").write_text(sh(["docker", "logs", ENGINE]).stdout + sh(["docker", "logs", ENGINE]).stderr)

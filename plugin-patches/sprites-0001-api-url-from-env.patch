@@ -1,0 +1,42 @@
+diff --git a/sprites_environment.py b/sprites_environment.py
+index 03b908f..bce4788 100644
+--- a/sprites_environment.py
++++ b/sprites_environment.py
+@@ -124,6 +124,19 @@ def _default_lookup(name: str):
+     return get_secret(name)
+ 
+ 
++def _api_url(lookup=None) -> str:
++    """The Sprites API base: ``SPRITES_API_URL`` when set (a gateway that holds the real token and adds it, or a
++    test double), else the SDK's default. Only http(s) URLs without credentials are accepted."""
++    from urllib.parse import urlsplit
++    raw = ((lookup or _default_lookup)("SPRITES_API_URL") or "").strip()
++    if not raw:
++        return ""
++    parts = urlsplit(raw)
++    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
++        raise SpritesTokenError("SPRITES_API_URL must be an http(s) URL without credentials.")
++    return raw.rstrip("/")
++
++
+ def _token_source(lookup=None) -> _TokenSource:
+     """Decide where the token comes from; see ``resolve_sprites_token``."""
+     lookup = lookup or _default_lookup
+@@ -1481,6 +1494,7 @@ class SpritesEnvironment(BaseEnvironment):
+         # source, never a new variable lookup.
+         self._SpritesClient = SpritesClient
+         self._client_timeout = max(30.0, float(timeout))
++        self._api_url = _api_url()
+         self._token_source = _token_source()
+         self._auth_lock = threading.Lock()
+         self._known_tokens = {}
+@@ -1602,7 +1616,8 @@ class SpritesEnvironment(BaseEnvironment):
+ 
+     def _new_client(self, token: str):
+         """A client for ``token`` that records HTTP 401 responses (see ``_http_auth``)."""
+-        client = self._SpritesClient(token=token, timeout=self._client_timeout)
++        kwargs = {"base_url": self._api_url} if self._api_url else {}
++        client = self._SpritesClient(token=token, timeout=self._client_timeout, **kwargs)
+         hooks = getattr(getattr(client, "_client", None), "event_hooks", None)
+         if isinstance(hooks, dict) and isinstance(hooks.get("response"), list):
+             hooks["response"].append(_note_http_status)

@@ -30,6 +30,22 @@ RUN cd /opt/hermes/scripts/whatsapp-bridge \
     && rm -rf /root/.npm \
     && chown -R hermes:hermes /opt/hermes/scripts/whatsapp-bridge
 
+# Code sandbox: Nous Research's Sprites terminal backend (MIT, third_party/hermes-plugin-sprites at upstream
+# 3cdcff1) as a bundled plugin, with one change (plugin-patches/): the Sprites API base comes from SPRITES_API_URL,
+# so a deployment can point it at a gateway that holds the real token (Wingtip's proxy) and give the engine only a
+# stand-in. Its SDK and that SDK's one extra dependency, pinned by hash.
+COPY third_party/hermes-plugin-sprites/ /opt/hermes/plugins/sprites/
+COPY plugin-patches/ /tmp/plugin-patches/
+RUN cd /opt/hermes && git apply --directory=plugins/sprites /tmp/plugin-patches/sprites-0001-api-url-from-env.patch \
+    && rm -rf /tmp/plugin-patches \
+    && /opt/hermes/.venv/bin/python -m ensurepip >/dev/null \
+    && printf 'sprites-py==0.5.1 --hash=sha256:d98cab60d94d32a4f7d6ffed8b5893c915827f6864c98ad3d4c2fd2112e6cb38\nclient-signals==0.5.0 --hash=sha256:bd04dcf9aaeb44af11cc83cef79e80353abc88c9fa2af81d7d07291ec9605e29\n' > /tmp/sprites-req.txt \
+    && /opt/hermes/.venv/bin/python -m pip install -q --no-deps --require-hashes --disable-pip-version-check -r /tmp/sprites-req.txt \
+    && /opt/hermes/.venv/bin/python -m pip uninstall -q -y pip \
+    && rm -f /tmp/sprites-req.txt \
+    && /opt/hermes/.venv/bin/python -m compileall -q /opt/hermes/plugins/sprites \
+    && /opt/hermes/.venv/bin/python -c "import sprites, client_signals"
+
 # Wingtip's control bridge (stdin/stdout JSON lines -> gateway control socket, as uid hermes).
 COPY image/bridge.py /opt/wingtip/bridge.py
 

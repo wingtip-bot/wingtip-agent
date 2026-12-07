@@ -35,6 +35,12 @@ file kept here is its license, in `third_party/hermes-agent/LICENSE`.
 5. Patches meant for upstream carry no Wingtip header comment, so they can be
    sent as they are; this table is the record of what they touch.
 
+## Bundled plugin
+
+| Path | What | Why |
+| --- | --- | --- |
+| `third_party/hermes-plugin-sprites/` (upstream 3cdcff1, MIT) + `plugin-patches/sprites-0001-api-url-from-env.patch` | Nous Research's Sprites terminal backend, installed as the bundled plugin `sprites`, with its SDK pinned by hash | Terminal, files and code execution run in one Fly Sprite per agent, never in the engine. The patch reads the Sprites API base from `SPRITES_API_URL` (the SDK supports it; the plugin didn't pass it), so the engine talks to Wingtip's gateway with a stand-in token and never holds the real one. To be offered upstream. |
+
 ## Performance patches
 
 Written on branch `wingtip-perf` of a clone of upstream at a428f534, tested
