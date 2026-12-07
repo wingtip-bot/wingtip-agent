@@ -1,0 +1,268 @@
+From 1992b792daeeef556ef7648ebce9c90dfd5001de Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 17:57:07 -0300
+Subject: [PATCH] wingtip: platform: read the Slack Web API base and file host
+ from the environment
+
+The Slack adapter called https://slack.com/api/ and the Slack CDN directly, so a
+deployment that keeps the bot and app tokens out of the agent process (a relay
+that adds them) or a local test double couldn't point it elsewhere.
+
+SLACK_API_URL (profile-scoped) now sets the Web API base for the adapter's SDK
+clients (Bolt's per-request clients copy it), the standalone sender, the media
+sender and DM resolution in send_message. SLACK_FILES_URL sends private file
+downloads to <SLACK_FILES_URL>/<slack host><path>, after the Slack-CDN
+allowlist check. Unset, both are Slack's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gateway/outbound/senders.py         |   7 +-
+ plugins/platforms/slack/adapter.py  |  55 ++++++++++++--
+ tests/gateway/test_slack_api_url.py | 108 ++++++++++++++++++++++++++++
+ 3 files changed, 165 insertions(+), 5 deletions(-)
+ create mode 100644 tests/gateway/test_slack_api_url.py
+
+diff --git a/gateway/outbound/senders.py b/gateway/outbound/senders.py
+index a0e320df73..af971e3dde 100644
+--- a/gateway/outbound/senders.py
++++ b/gateway/outbound/senders.py
+@@ -169,13 +169,18 @@ async def _resolve_slack_user_target(token, chat_id):
+         return None, {"error": "aiohttp not installed. Run: "
+                       f"{install_hint('messaging')}"}
+     from gateway.platforms.base import describe_proxy_error, resolve_proxy_url, proxy_kwargs_for_aiohttp
++    from gateway.platforms._shared import get_scoped_secret
+     proxy = resolve_proxy_url()
++    # SLACK_API_URL: another Web API base (a relay that holds the token, a test double), as in the Slack adapter.
++    api_url = str(get_scoped_secret("SLACK_API_URL", "") or "").strip().rstrip("/") + "/"
++    if api_url == "/":
++        api_url = "https://slack.com/api/"
+     try:
+         _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(proxy)
+         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), **_sess_kw) as session:
+             async def post_api(method, payload):
+-                async with session.post(f"https://slack.com/api/{method}", headers=headers, json=payload,
++                async with session.post(f"{api_url}{method}", headers=headers, json=payload,
+                                         **_req_kw) as resp:
+                     return await resp.json()
+ 
+diff --git a/plugins/platforms/slack/adapter.py b/plugins/platforms/slack/adapter.py
+index 65c0fa7631..08b587effa 100644
+--- a/plugins/platforms/slack/adapter.py
++++ b/plugins/platforms/slack/adapter.py
+@@ -865,6 +865,21 @@ async def _cancel_socket_tasks(tasks: Any) -> None:
+ 
+ _SLACK_PROXY_HOSTS = ("slack.com", "files.slack.com", "wss-primary.slack.com")
+ 
++_SLACK_DEFAULT_API_URL = "https://slack.com/api/"
++
++
++def _slack_api_url() -> str:
++    """Web API base for this profile: ``SLACK_API_URL`` when set (a relay that holds the tokens and adds
++    them, a local test double), else Slack's. Always ends with ``/``, as ``slack_sdk`` expects."""
++    raw = str(_get_scoped_secret("SLACK_API_URL", "") or "").strip()
++    return raw.rstrip("/") + "/" if raw else _SLACK_DEFAULT_API_URL
++
++
++def _slack_files_url() -> str:
++    """``SLACK_FILES_URL``: a relay that fetches private Slack files with the bot token it holds. Downloads
++    then go to ``<SLACK_FILES_URL>/<slack host><path>`` instead of the Slack CDN. Empty: straight to Slack."""
++    return str(_get_scoped_secret("SLACK_FILES_URL", "") or "").strip().rstrip("/")
++
+ 
+ def _resolve_slack_proxy_url() -> Optional[str]:
+     """Resolve a proxy URL that Slack SDK clients can safely use."""
+@@ -1725,7 +1740,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
+ 
+     @staticmethod
+     def _new_web_client(token: str, proxy_url: Optional[str]) -> Any:
+-        client = AsyncWebClient(token=token, user_agent_prefix=hermes_user_agent("HermesAgent"))
++        client = AsyncWebClient(
++            token=token, base_url=_slack_api_url(), user_agent_prefix=hermes_user_agent("HermesAgent"))
+         _apply_slack_proxy(client, proxy_url)
+         return client
+ 
+@@ -6429,6 +6445,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
+                 "Blocked non-Slack-CDN file URL (token-exfiltration protection): "
+                 f"{safe_url_for_log(url)}")
+         bot_token = self._resolve_download_token(url, team_id)
++        if relay := _slack_files_url():
++            return await self._download_slack_file_via_relay(relay, url, bot_token, html_label)
+         async with create_ssrf_safe_async_client(
+             timeout=30.0, follow_redirects=False, event_hooks={"response": [ssrf_redirect_guard]}
+         ) as client:
+@@ -6476,6 +6494,35 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
+                         continue
+                     raise
+ 
++    async def _download_slack_file_via_relay(
++        self, relay: str, url: str, bot_token: str, html_label: str) -> bytes:
++        """Fetch a Slack CDN file through the configured ``SLACK_FILES_URL`` relay, which holds the bot token
++        and follows Slack's redirects itself. The URL already passed the Slack-CDN allowlist; the relay is
++        operator configuration, so the private-address check that guards Slack URLs does not apply to it."""
++        import httpx
++        from urllib.parse import urlsplit
++        parts = urlsplit(url)
++        target = f"{relay}/{parts.hostname}{parts.path or '/'}" + (f"?{parts.query}" if parts.query else "")
++        async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
++            for attempt in range(3):
++                try:
++                    response = await client.get(target, headers={"Authorization": f"Bearer {bot_token}"})
++                    response.raise_for_status()
++                    ct = response.headers.get("content-type", "")
++                    if "text/html" in ct:
++                        raise ValueError(
++                            f"Slack returned HTML instead of {html_label} (content-type: {ct}); "
++                            "check bot token scopes and file permissions")
++                    return response.content
++                except (httpx.TimeoutException, httpx.HTTPStatusError) as exc:
++                    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 429:
++                        raise
++                    if attempt < 2:
++                        await asyncio.sleep(1.5 * (attempt + 1))
++                        continue
++                    raise
++        raise RuntimeError("unreachable")  # pragma: no cover
++
+     async def _download_slack_file(
+         self, url: str, ext: str, audio: bool = False, team_id: str = "") -> str:
+         """Download a Slack image/audio file and cache it; returns the cached path."""
+@@ -6692,10 +6739,10 @@ def _standalone_proxy_kwargs() -> tuple[dict[str, Any], dict[str, Any]]:
+ 
+ 
+ async def _slack_json_post(session, token: str, method: str, payload: dict, req_kw: dict) -> dict:
+-    """POST ``payload`` to ``https://slack.com/api/<method>`` with a bearer token; JSON body."""
++    """POST ``payload`` to ``<Web API base>/<method>`` with a bearer token; JSON body."""
+     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+     async with session.post(
+-        f"https://slack.com/api/{method}", headers=headers, json=payload, **req_kw) as resp:
++        f"{_slack_api_url()}{method}", headers=headers, json=payload, **req_kw) as resp:
+         return await resp.json()
+ 
+ 
+@@ -6791,7 +6838,7 @@ async def _standalone_send_media(
+         return {
+             'error': "slack_sdk not installed. Run: pip install 'slack-sdk' (required for Slack MEDIA delivery via send_message)",
+         }
+-    client = _AsyncWebClient(token=token)
++    client = _AsyncWebClient(token=token, base_url=_slack_api_url())
+     _apply_slack_proxy(client, proxy := resolve_proxy_url())  # every catch below: the error may echo it
+     last_message_id = None
+     # The upload API cannot carry unfurl controls; explicit ones need a separate caption post.
+diff --git a/tests/gateway/test_slack_api_url.py b/tests/gateway/test_slack_api_url.py
+new file mode 100644
+index 0000000000..33010ab4bf
+--- /dev/null
++++ b/tests/gateway/test_slack_api_url.py
+@@ -0,0 +1,108 @@
++"""``SLACK_API_URL`` and ``SLACK_FILES_URL`` point the Slack adapter at another Web API base and file host (a relay
++that holds the tokens and adds them, or a local test double). Unset, it talks to Slack."""
++
++import sys
++from types import SimpleNamespace
++from unittest.mock import MagicMock
++
++import httpx
++import pytest
++
++if "slack_bolt" not in sys.modules:
++    for name in (
++        "slack_bolt", "slack_bolt.adapter", "slack_bolt.adapter.socket_mode",
++        "slack_bolt.adapter.socket_mode.async_handler", "slack_bolt.async_app",
++        "slack_sdk", "slack_sdk.web", "slack_sdk.web.async_client", "slack_sdk.errors",
++    ):
++        sys.modules.setdefault(name, MagicMock())
++if "aiohttp" not in sys.modules:
++    sys.modules.setdefault("aiohttp", MagicMock())
++
++from gateway.config import PlatformConfig
++import plugins.platforms.slack.adapter as slack
++from plugins.platforms.slack.adapter import SlackAdapter
++
++
++def _env(monkeypatch, **values):
++    monkeypatch.setattr(slack, "_get_scoped_secret", lambda name, default=None, **kw: values.get(name, default))
++
++
++def test_default_api_url_is_slack(monkeypatch):
++    _env(monkeypatch)
++    assert slack._slack_api_url() == "https://slack.com/api/"
++    assert slack._slack_files_url() == ""
++
++
++def test_configured_api_url_gets_one_trailing_slash(monkeypatch):
++    _env(monkeypatch, SLACK_API_URL="http://relay.local:8710/slack/api/")
++    assert slack._slack_api_url() == "http://relay.local:8710/slack/api/"
++    _env(monkeypatch, SLACK_API_URL="http://relay.local:8710/slack/api")
++    assert slack._slack_api_url() == "http://relay.local:8710/slack/api/"
++
++
++def test_web_clients_use_the_configured_base(monkeypatch):
++    _env(monkeypatch, SLACK_API_URL="http://relay.local:8710/slack/api")
++    seen = {}
++
++    def fake_client(**kw):
++        seen.update(kw)
++        return SimpleNamespace()
++    monkeypatch.setattr(slack, "AsyncWebClient", fake_client)
++    SlackAdapter._new_web_client("xoxb-standin", None)
++    assert seen["base_url"] == "http://relay.local:8710/slack/api/"
++
++
++@pytest.mark.asyncio
++async def test_json_post_uses_the_configured_base(monkeypatch):
++    _env(monkeypatch, SLACK_API_URL="http://relay.local:8710/slack/api")
++    urls = []
++
++    class Resp:
++        async def __aenter__(self):
++            return self
++
++        async def __aexit__(self, *a):
++            return False
++
++        async def json(self):
++            return {"ok": True}
++
++    class Session:
++        def post(self, url, **kw):
++            urls.append(url)
++            return Resp()
++    assert await slack._slack_json_post(Session(), "standin", "chat.postMessage", {}, {}) == {"ok": True}
++    assert urls == ["http://relay.local:8710/slack/api/chat.postMessage"]
++
++
++@pytest.mark.asyncio
++async def test_file_downloads_go_through_the_files_relay(monkeypatch):
++    _env(monkeypatch, SLACK_FILES_URL="http://relay.local:8710/slack/files/")
++    adapter = SlackAdapter.__new__(SlackAdapter)
++    adapter.config = PlatformConfig(token="standin-token")
++    adapter._team_clients = {}
++    monkeypatch.setattr("tools.url_safety.is_safe_url", lambda url: True)
++    seen = []
++
++    def handler(request):
++        seen.append((str(request.url), request.headers.get("authorization")))
++        return httpx.Response(200, content=b"bytes", headers={"content-type": "image/png"})
++    real_client = httpx.AsyncClient
++    monkeypatch.setattr(httpx, "AsyncClient",
++                        lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
++    data = await adapter._download_slack_file_bytes(
++        "https://files.slack.com/files-pri/T1-F2/a.png?x=1", html_label="media")
++    assert data == b"bytes"
++    assert seen == [("http://relay.local:8710/slack/files/files.slack.com/files-pri/T1-F2/a.png?x=1",
++                     "Bearer standin-token")]
++
++
++@pytest.mark.asyncio
++async def test_relay_does_not_lift_the_slack_cdn_allowlist(monkeypatch):
++    _env(monkeypatch, SLACK_FILES_URL="http://relay.local:8710/slack/files")
++    adapter = SlackAdapter.__new__(SlackAdapter)
++    adapter.config = PlatformConfig(token="standin-token")
++    adapter._team_clients = {}
++    monkeypatch.setattr("tools.url_safety.is_safe_url", lambda url: True)
++    with pytest.raises(ValueError, match="non-Slack-CDN"):
++        await adapter._download_slack_file_bytes("https://evil.example/files-pri/T1-F2/a.png")
+-- 
+2.53.0
+

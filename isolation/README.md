@@ -63,7 +63,7 @@ isolation/bin/isolation-gate.sh hermes-wingtip:dev
 - **Dec 7, 2026, patch 0060:** a settled delivery keeps only a digest, and the freed bytes are zeroed (`secure_delete`): FS3 and the raw file scan find nothing. Gate on the 60-patch image: 86 tests, 0 leaks. Old page copies can stay in the store's write-ahead log until later writes reuse it.
 - **Dec 7, 2026, WhatsApp Business and relayed channel tokens (patch 0061):** W1-W4 added; Telegram and WhatsApp run with stand-in tokens through relay paths, as in production. Gate on the 61-patch image: 90 tests, 0 leaks.
 
-Channels not covered yet: socket channels (Discord, Slack). Telegram and WhatsApp Business run the way Wingtip configures them: the engine holds stand-in tokens (`<bot id>:<proxy key>`, the proxy key) and reaches the platforms through relay paths.
+Channels not covered yet: socket channels (Discord, Slack). Since patch 0062 Slack runs with stand-in tokens too (Web API and private files through a relay, `SLACK_API_URL` and `SLACK_FILES_URL`); the suite doesn't drive a fake Slack yet. Telegram and WhatsApp Business run the way Wingtip configures them: the engine holds stand-in tokens (`<bot id>:<proxy key>`, the proxy key) and reaches the platforms through relay paths.
 
 What the suite does not cover: one process means one Unix user, one heap and one CPU budget. Code execution in
 the engine would read every profile; that is why Wingtip turns off every tool that runs code or touches files,
