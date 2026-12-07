@@ -1,0 +1,184 @@
+From 41ad0b93c0df5ed3dd333200ccc085e2ce006ecf Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 18:09:07 -0300
+Subject: [PATCH] wingtip: platform: read the Discord REST and gateway URLs
+ from the environment
+
+The Discord adapter's discord.py client called https://discord.com/api/v10 and
+wss://*.discord.gg directly, so a deployment that keeps the bot token out of the
+agent process (a relay that adds it) or a local test double couldn't point it
+elsewhere.
+
+DISCORD_API_URL and DISCORD_GATEWAY_URL (profile-scoped) now route one client's
+REST calls to <DISCORD_API_URL>/<path> and its gateway connections, resumes
+included, to <DISCORD_GATEWAY_URL>/<discord.gg host>/?<query>. The override is
+per client (its HTTPClient's request and ws_connect), so other profiles in the
+process keep their own. The standalone sender reads DISCORD_API_URL too. Voice
+and CDN hosts are left alone. Unset, both are Discord's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugins/platforms/discord/adapter.py         | 38 +++++++++++
+ plugins/platforms/discord/standalone_rest.py | 10 ++-
+ tests/gateway/test_discord_relay_urls.py     | 72 ++++++++++++++++++++
+ 3 files changed, 119 insertions(+), 1 deletion(-)
+ create mode 100644 tests/gateway/test_discord_relay_urls.py
+
+diff --git a/plugins/platforms/discord/adapter.py b/plugins/platforms/discord/adapter.py
+index 1994b02d27..02969f7d72 100644
+--- a/plugins/platforms/discord/adapter.py
++++ b/plugins/platforms/discord/adapter.py
+@@ -611,6 +611,43 @@ def check_discord_requirements() -> bool:
+     return True
+ 
+ 
++def _discord_relay_urls() -> tuple[str, str]:
++    """``(DISCORD_API_URL, DISCORD_GATEWAY_URL)`` for this profile, each without a trailing ``/``; empty when unset.
++
++    A deployment that keeps the bot token out of the agent process sets them to a relay that adds the token: REST
++    calls go to ``<DISCORD_API_URL>/<path>`` instead of ``https://discord.com/api/v10/<path>``, and gateway
++    connections to ``<DISCORD_GATEWAY_URL>/<discord.gg host>/?<query>`` (resumes keep the host Discord named)."""
++    from gateway.platforms._shared import get_scoped_secret
++    return tuple(str(get_scoped_secret(name, "") or "").strip().rstrip("/")  # type: ignore[return-value]
++                 for name in ("DISCORD_API_URL", "DISCORD_GATEWAY_URL"))
++
++
++def _route_discord_client(client: Any, api: str, gateway: str) -> None:
++    """Point one discord.py client's REST and gateway connections at ``api`` / ``gateway`` (per client, so other
++    profiles in the process are untouched). Other hosts (voice, CDN) are left alone."""
++    http = client.http
++    if api:
++        from discord.http import Route
++        request = http.request
++
++        async def relayed_request(route, **kwargs):
++            if route.url.startswith(Route.BASE):
++                route.url = api + route.url[len(Route.BASE):]
++            return await request(route, **kwargs)
++        http.request = relayed_request
++    if gateway:
++        import yarl
++        ws_connect = http.ws_connect
++
++        async def relayed_ws_connect(url, **kwargs):
++            u = yarl.URL(str(url))
++            host = (u.host or "").lower()
++            if u.scheme in ("ws", "wss") and (host == "discord.gg" or host.endswith(".discord.gg")):
++                url = f"{gateway}/{host}{u.path or '/'}" + (f"?{u.query_string}" if u.query_string else "")
++            return await ws_connect(url, **kwargs)
++        http.ws_connect = relayed_ws_connect
++
++
+ def _build_allowed_mentions(extra: Optional[dict] = None):
+     """Build Discord ``AllowedMentions`` denying @everyone/@here/roles by default (any LLM output
+     with ``@everyone`` would otherwise ping the server); user / replied-user pings stay on.
+@@ -1455,6 +1492,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
+                 allowed_mentions=_build_allowed_mentions(getattr(self.config, "extra", None)),
+                 **proxy_kwargs_for_bot(proxy_url),
+             )
++            _route_discord_client(self._client, *_discord_relay_urls())
+             # Fresh connection, fresh dispatch-side silence window: the previous client's last
+             # DISPATCH stamp must not leak into this connection's liveness samples (#109521).
+             # READY itself is a DISPATCH event, so a healthy connection stamps almost immediately.
+diff --git a/plugins/platforms/discord/standalone_rest.py b/plugins/platforms/discord/standalone_rest.py
+index f797657f95..76a2c80445 100644
+--- a/plugins/platforms/discord/standalone_rest.py
++++ b/plugins/platforms/discord/standalone_rest.py
+@@ -19,7 +19,15 @@ _bucket_open_at: dict[str, float] = {}  # url -> monotonic time its bucket refil
+ 
+ 
+ def api_url(path: str) -> str:
+-    """``https://discord.com/api/v10/<path>``, from discord.py's ``Route.BASE`` when installed."""
++    """``https://discord.com/api/v10/<path>``, from discord.py's ``Route.BASE`` when installed, or the profile's
++    ``DISCORD_API_URL`` (a relay that holds the bot token) when set."""
++    try:
++        from gateway.platforms._shared import get_scoped_secret
++        relay = str(get_scoped_secret("DISCORD_API_URL", "") or "").strip()
++    except Exception:
++        relay = ""
++    if relay:
++        return f"{relay.rstrip('/')}/{path.lstrip('/')}"
+     try:
+         from discord.http import Route
+         base = Route.BASE
+diff --git a/tests/gateway/test_discord_relay_urls.py b/tests/gateway/test_discord_relay_urls.py
+new file mode 100644
+index 0000000000..51bb772e08
+--- /dev/null
++++ b/tests/gateway/test_discord_relay_urls.py
+@@ -0,0 +1,72 @@
++"""``DISCORD_API_URL`` and ``DISCORD_GATEWAY_URL`` point one Discord client's REST calls and gateway connections at a
++relay that holds the bot token (or a local test double). Unset, the client talks to Discord."""
++
++from types import SimpleNamespace
++
++import sys
++import types
++
++import pytest
++
++
++class Route:   # discord.py's Route, as far as these tests need it (the suite runs on a discord stub)
++    BASE = "https://discord.com/api/v10"
++
++    def __init__(self, method, path, **params):
++        self.url = self.BASE + path.format_map(params)
++
++
++@pytest.fixture(autouse=True)
++def _discord_http(monkeypatch):
++    monkeypatch.setitem(sys.modules, "discord.http", types.SimpleNamespace(Route=Route))
++
++
++import plugins.platforms.discord.adapter as dc
++from plugins.platforms.discord import standalone_rest
++
++
++def _client():
++    seen = SimpleNamespace(urls=[], ws=[])
++
++    async def request(route, **kw):
++        seen.urls.append(route.url)
++        return {}
++
++    async def ws_connect(url, **kw):
++        seen.ws.append(url)
++        return None
++    return SimpleNamespace(http=SimpleNamespace(request=request, ws_connect=ws_connect)), seen
++
++
++@pytest.mark.asyncio
++async def test_unset_leaves_the_client_alone():
++    client, seen = _client()
++    dc._route_discord_client(client, "", "")
++    await client.http.request(Route("GET", "/users/@me"))
++    await client.http.ws_connect("wss://gateway.discord.gg/?v=10&encoding=json")
++    assert seen.urls == ["https://discord.com/api/v10/users/@me"]
++    assert seen.ws == ["wss://gateway.discord.gg/?v=10&encoding=json"]
++
++
++@pytest.mark.asyncio
++async def test_rest_and_gateway_go_to_the_relay():
++    client, seen = _client()
++    dc._route_discord_client(client, "http://relay.local:8710/dc/api", "ws://relay.local:8710/dc/gw")
++    await client.http.request(Route("POST", "/channels/{channel_id}/messages", channel_id=123))
++    await client.http.ws_connect("wss://gateway.discord.gg/?v=10&encoding=json&compress=zstd-stream")
++    await client.http.ws_connect("wss://gateway-us-east1-b.discord.gg?v=10&encoding=json")   # a resume URL
++    await client.http.ws_connect("wss://example.discord.media/?v=8")                          # voice: untouched
++    assert seen.urls == ["http://relay.local:8710/dc/api/channels/123/messages"]
++    assert seen.ws == [
++        "ws://relay.local:8710/dc/gw/gateway.discord.gg/?v=10&encoding=json&compress=zstd-stream",
++        "ws://relay.local:8710/dc/gw/gateway-us-east1-b.discord.gg/?v=10&encoding=json",
++        "wss://example.discord.media/?v=8"]
++
++
++def test_relay_urls_are_read_per_profile(monkeypatch):
++    values = {"DISCORD_API_URL": "http://relay.local:8710/dc/api/", "DISCORD_GATEWAY_URL": "ws://relay.local:8710/dc/gw/"}
++    monkeypatch.setattr("gateway.platforms._shared.get_scoped_secret", lambda name, default=None, **kw: values.get(name, default))
++    assert dc._discord_relay_urls() == ("http://relay.local:8710/dc/api", "ws://relay.local:8710/dc/gw")
++    assert standalone_rest.api_url("/channels/1/messages") == "http://relay.local:8710/dc/api/channels/1/messages"
++    monkeypatch.setattr("gateway.platforms._shared.get_scoped_secret", lambda name, default=None, **kw: default)
++    assert standalone_rest.api_url("channels/1/messages") == "https://discord.com/api/v10/channels/1/messages"
+-- 
+2.53.0
+
