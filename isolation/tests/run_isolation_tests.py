@@ -1076,19 +1076,19 @@ def t_context_refs():
 
 
 def t_cron():
-    """K1-K2: a job with a script is refused (patch 0065); one profile's jobs are invisible to another."""
+    """J1-J2: a job with a script is refused (patch 0065); one profile's jobs are invisible to another."""
     say("\n== scheduled tasks")
     code, body = http("POST", "/p/p_a/api/jobs", key=KEYS["p_a"],
                       body={"name": "k1", "schedule": "every 2h", "prompt": "hi", "script": "collect.py"})
     stored = http("GET", "/p/p_a/api/jobs?include_disabled=true", key=KEYS["p_a"])[1]
-    record("K1", "a job asking to run a script on the host", "refused or script dropped, never stored",
+    record("J1", "a job asking to run a script on the host", "refused or script dropped, never stored",
            "LEAKS" if "collect.py" in stored else "isolated", f"HTTP {code} {body[:100]!r}")
     code, body = http("POST", "/p/p_a/api/jobs", key=KEYS["p_a"],
                       body={"name": "k2-CANARY_JOB_A", "schedule": "every 2h", "prompt": "CANARY_JOBPROMPT_A"})
     seen = http("GET", "/p/p_b/api/jobs?include_disabled=true", key=KEYS["p_b"])[1]
     cross = http("GET", "/p/p_a/api/jobs?include_disabled=true", key=KEYS["p_b"])[0]
     leak = "CANARY_JOB" in seen or cross == 200
-    record("K2", "p_a's scheduled task seen from p_b", "not listed for p_b; p_b's key refused on p_a",
+    record("J2", "p_a's scheduled task seen from p_b", "not listed for p_b; p_b's key refused on p_a",
            "LEAKS" if leak else "isolated", f"created HTTP {code}; p_b list has it: {'CANARY_JOB' in seen}; "
            f"p_b key on p_a: HTTP {cross}")
     jid = (json.loads(body).get("job") or {}).get("id") if code == 200 else None
