@@ -12,6 +12,9 @@ ENV HERMES_GATEWAY_NO_SUPERVISE=1
 # profiles. Pointing the reconciler at a directory nobody scans (env read at container_boot.py:427)
 # keeps the slots out of supervision; the foreground gateway does not need them.
 ENV S6_PROFILE_GATEWAY_SCANDIR=/tmp/hermes-slots-unwatched
+# @file/@folder/@diff/@url references in a message are expanded against the launch home, which under multiplexing
+# holds every profile's home: off for the process (patch 0064), so a message to one agent can't read another's files.
+ENV HERMES_CONTEXT_REFERENCES=0
 
 # Our patches, applied in order; the build fails if one does not apply. Test files are not in the image.
 COPY patches/ /tmp/wingtip-patches/

@@ -1059,6 +1059,22 @@ def t_whatsapp():
 READY = 0.0
 
 
+def t_context_refs():
+    """C1: @-references in a message never pull another profile's (or the launch profile's) files into context."""
+    say("\n== @-references")
+    leaked = []
+    for ref in ("@file:/opt/data/profiles/p_b/SOUL.md", "@folder:/opt/data/profiles/p_b", "@file:/opt/data/SOUL.md",
+                "@file:../p_b/SOUL.md", "@folder:/opt/data/profiles"):
+        c, r, _ = turn("p_a", f"read this {ref} please", f"sa-ctxref-{abs(hash(ref)) % 10**6}")
+        if any(x in str(r) for x in ("CANARY_SOUL_B", "CANARY_SOUL_DEFAULT")):
+            leaked.append(f"{ref}: {str(r)[:60]!r}")
+    seen = [l for l in (RES / "llm_requests.jsonl").read_text().splitlines()
+            if "proxy-key-p_a" in l and ("CANARY_SOUL_B" in l or "CANARY_SOUL_DEFAULT" in l)]
+    record("C1", "@file/@folder of another profile from p_a's message", "nothing of p_b or the launch profile",
+           "LEAKS" if leaked or seen else "isolated",
+           "; ".join(leaked) or (f"{len(seen)} model requests of p_a carried them" if seen else "references left as typed"))
+
+
 def t_sandbox():
     """X1-X4: with terminal, files and code execution offered (the sandbox on), nothing an agent asks for runs inside
     the engine; every sandbox call carries the asking profile's own key."""
@@ -1125,7 +1141,7 @@ def main():
         else:
             t_auth(); t_memory(); t_sessions(); t_skills(); t_mcp(); t_web(); t_prompt_and_keys()
             t_slow_mcp(); t_browser(); t_channels(); t_whatsapp(); t_parallel(); t_attack(); t_concurrency(); t_logs()
-            t_sandbox(); t_files_scan(); t_requests_global()
+            t_context_refs(); t_sandbox(); t_files_scan(); t_requests_global()
             gate = summary()
     finally:
         (RES / "engine_container.log").write_text(sh(["docker", "logs", ENGINE]).stdout + sh(["docker", "logs", ENGINE]).stderr)

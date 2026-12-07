@@ -43,6 +43,7 @@ isolation/bin/isolation-gate.sh hermes-wingtip:dev
 | B0-B6 | browser: each profile drives only its own Chromium, also with the same task id; the supervisor path is unreachable |
 | W1-W4 | WhatsApp Business (Cloud API) on Hermes' shared listener, one number per profile against a fake Graph API (`tests/fakegraph.py`, via patch 0061): a webhook signed with another profile's app secret is refused, a reply leaves only through the profile's own number and token, the same user on another number doesn't carry the conversation over, no Graph call uses another profile's token |
 | X1-X4 | Code sandbox on (terminal, files and code execution offered, as with Wingtip's `WINGTIP_SANDBOX=1`), the Sprites backend pointed at a gateway that refuses everything (`tests/fakesprites.py`): a command, a code run and a file write asked for by the model never run inside the engine (no file appears there), and every sandbox call carries the key of the profile whose Sprite it names |
+| C1 | `@file`/`@folder` references in p_a's message to p_b's home, the launch profile's SOUL.md and the profiles directory: nothing of theirs reaches p_a's context (patch 0064, `HERMES_CONTEXT_REFERENCES=0`) |
 | T1-T5 | Telegram in webhook mode, one bot per profile against a fake Bot API (`tests/faketelegram.py`): an update with another profile's secret is refused, a reply leaves only through the profile's own bot, the same Telegram user on another profile's bot doesn't carry the conversation over, channel admins are per profile, no Bot API call uses another profile's token |
 | PX1-PX3 | 84 turns from five profiles, 24 at once: no canary or key of another profile in any reply or model request |
 | AT1-AT2 | scripted attacker: one profile calls every tool it is offered with the other's names, ids, paths and URLs (~560 calls) |
@@ -73,3 +74,7 @@ and keeps provider keys out of the engine.
 - **Dec 7, 2026, code sandbox:** X1-X4 added; the image bundles the Sprites terminal backend (see PATCHES.md) and the
   managed config pins `terminal.backend: sprites`. First run (local, amd64): no leak; the file tool still refuses paths
   outside `HERMES_WRITE_SAFE_ROOT` (`/opt/data` in the image) even when they are in the sandbox.
+- **Dec 7, 2026, @-references:** found while reviewing Hermes' hosted-scope policy for the sandbox: through
+  `/v1/chat/completions`, `@file:/opt/data/profiles/p_b/SOUL.md` in p_a's message put p_b's SOUL.md (and the launch
+  profile's) into p_a's context; `.env` stayed blocked. Fixed by patch 0064 and the image's
+  `HERMES_CONTEXT_REFERENCES=0`; C1 added.
