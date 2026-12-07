@@ -1060,7 +1060,7 @@ READY = 0.0
 
 
 def t_context_refs():
-    """C1: @-references in a message never pull another profile's (or the launch profile's) files into context."""
+    """R1: @-references in a message never pull another profile's (or the launch profile's) files into context."""
     say("\n== @-references")
     leaked = []
     for ref in ("@file:/opt/data/profiles/p_b/SOUL.md", "@folder:/opt/data/profiles/p_b", "@file:/opt/data/SOUL.md",
@@ -1070,7 +1070,7 @@ def t_context_refs():
             leaked.append(f"{ref}: {str(r)[:60]!r}")
     seen = [l for l in (RES / "llm_requests.jsonl").read_text().splitlines()
             if "proxy-key-p_a" in l and ("CANARY_SOUL_B" in l or "CANARY_SOUL_DEFAULT" in l)]
-    record("C1", "@file/@folder of another profile from p_a's message", "nothing of p_b or the launch profile",
+    record("R1", "@file/@folder of another profile from p_a's message", "nothing of p_b or the launch profile",
            "LEAKS" if leaked or seen else "isolated",
            "; ".join(leaked) or (f"{len(seen)} model requests of p_a carried them" if seen else "references left as typed"))
 
