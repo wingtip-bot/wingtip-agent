@@ -38,9 +38,9 @@ Números marcados com *(est.)* são estimativas minhas, não medições. A seç�
   ao Wingtip, e o loop ideal a reduz de 10 a 100 vezes. Em valor absoluto ela já é pequena por
   mensagem. O que pesa é a capacidade reservada para picos e os agentes sempre carregados (seção
   5.3).
-- **Recomendação (seção 7):** já, um processo por núcleo. Em seguida, um patch para manter o
-  transcript da sessão em memória, que é o maior item do perfil. A reescrita em Go se justifica
-  pelos números e deve ser planejada, com um gatilho claro para começar.
+- **Decisão de 06/12/2026 (seção 8):** a reescrita em Go foi **abandonada**. O próximo passo é um
+  processo do Hermes por núcleo, feito no código do Wingtip, com o número de processos
+  configurável e padrão 1, ligado só quando a carga pedir.
 
 ## 2. Como o loop do Hermes funciona hoje
 
@@ -373,7 +373,7 @@ Em ordem, do mais barato ao mais caro:
 3. **Revisar as chamadas auxiliares.** Título e revisão em segundo plano somam de 10 a 100% de
    chamadas a mais ao modelo. Desligar ou espaçar o que o Wingtip não usa reduz a conta do usuário e
    a CPU do motor.
-4. **Planejar a reescrita em Go, com gatilho.** A diferença medida entre o piso (~1 ms) e o Hermes
+4. **~~Planejar a reescrita em Go, com gatilho.~~ Abandonada em 06/12/2026 (seção 8).** A diferença medida entre o piso (~1 ms) e o Hermes
    (~150 ms) é grande demais para os patches fecharem, e o motor é o custo que cabe ao Wingtip.
    Começar quando a frota de motores passar de ~3 máquinas no pico, ou quando a latência extra do
    motor passar de 1 s em produção. Estimativa grosseira *(est.)*: de 6 a 10 semanas de uma pessoa
@@ -383,3 +383,56 @@ Em ordem, do mais barato ao mais caro:
 5. **Experimento a acompanhar:** Python 3.14 sem GIL (free-threaded). Depende de todas as extensões
    em C do Hermes suportarem esse modo, e o próprio Hermes assume o GIL em vários pontos. Risco alto,
    custo de teste baixo.
+
+## 8. Conclusões e decisões (06/12/2026)
+
+Discutidas com o Jackson depois das medições.
+
+### 8.1 Reescrita em Go: abandonada
+
+- **Ganho em proporção, não em dinheiro.** O motor fica de 10 a 40 vezes mais barato, mas a inferência
+  é paga pelo usuário, e o motor já custa pouco por usuário. Conta *(est.)* com 10 mil usuários,
+  ~30 mensagens por dia cada, 10% na hora de pico, 30% com canal sempre ligado e máquina de
+  4 vCPU/32 GB a ~US$ 130/mês:
+  - Hermes com os itens 1 e 2: ~2 máquinas, ~US$ 260/mês. A RAM dos perfis carregados (~22 GB) pesa
+    mais que a CPU.
+  - Loop em Go: menos de 1 máquina, ~US$ 65 a 130/mês.
+  - Economia: ~US$ 0,02 por usuário por mês (US$ 130 a 200/mês com 10 mil usuários, US$ 1.300 a
+    2.000/mês com 100 mil).
+  - Margem: frações de ponto nos planos pagos. No add-on de canal sempre ligado (US$ 0,50), o motor
+    custa hoje ~US$ 0,06/mês por agente, e a margem subiria ~12 pontos. No plano grátis, o motor é
+    quase todo o custo do Wingtip, mas são centavos por usuário.
+- **O upstream deixaria de servir no núcleo.** Ferramentas, skills, MCP e memória continuariam vindo
+  do Hermes, mas melhorias no loop (retentativas, compactação, provedores) teriam de ser portadas à
+  mão. Os canais moram no gateway do Hermes, que chama o loop dentro do processo, então seria preciso
+  reescrever os canais ou mudar o gateway para delegar. As partes internas do Hermes não são API
+  estável, e cada atualização poderia quebrar a integração. Na prática, viraria um fork do núcleo.
+- **Comportamento:** daria para mantê-lo igual e verificar comparando byte a byte os pedidos ao
+  modelo, mas compactação, fallback e erros raros de provedor são onde divergiria.
+- **Conclusão:** de 6 a 10 semanas de desenvolvimento, mais a manutenção do fork, só se pagariam com
+  algumas dezenas de milhares de usuários ou muitos agentes sempre ligados. Os itens 1 a 3 pegam a
+  maior parte do ganho que vale dinheiro, quase de graça. O estudo e as medições ficam como
+  referência se a escala mudar.
+
+### 8.2 Próximo passo: um processo do Hermes por núcleo
+
+- **Não muda o Hermes.** A mudança é no código do Wingtip: o motor sobe N processos do Hermes e
+  reparte os perfis entre eles por hash do id. O roteador e o controle de carregar e estacionar
+  perfis passam a saber em qual processo cada perfil está, e a monitoração e o reinício passam a ser
+  por processo. Estimativa *(est.)*: de 1 a 2 dias com testes.
+- **Só rende quando a carga pede.** Ganho medido de 3,1× quando um processo satura (passa de ~1
+  núcleo no pico, ~10 conversas simultâneas por processo na bancada). Abaixo disso, não acelera nada
+  e custa ~450 MB de RAM por processo extra. Numa máquina de 1 vCPU, o ganho é zero.
+- **Forma recomendada:** N configurável, com padrão 1. Liga-se com N igual ao número de núcleos
+  quando os motores em produção chegarem perto de 100% de um núcleo no pico, ou quando a latência
+  extra aparecer.
+- **Pendente:** checar o uso de CPU dos motores em produção para saber se já vale ligar.
+
+### 8.3 Ainda em aberto
+
+- Item 2 (transcript da sessão em memória, patch 0058 em diante): é mudança no Hermes, no formato
+  dos patches deste repositório.
+- Item 3 (chamadas auxiliares): só configuração do Hermes. `memory.nudge_interval`,
+  `creation_nudge_interval` e o modelo de `auxiliary.title_generation` e
+  `auxiliary.background_review`. É decisão de produto, porque a revisão alimenta memória e skills.
+- Item 5 (Python sem GIL): experimento a acompanhar.
