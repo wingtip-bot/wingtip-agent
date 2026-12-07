@@ -34,7 +34,7 @@ and the public internet. The browser tool drives a Chromium in a separate contai
 
 ## The patches
 
-59 patches, listed with the files they touch, the reason and their upstream status in
+60 patches, listed with the files they touch, the reason and their upstream status in
 [`PATCHES.md`](PATCHES.md). In short:
 
 | Patches | What they do |
@@ -44,6 +44,7 @@ and the public internet. The browser tool drives a Chromium in a separate contai
 | 0041 | Backport of an upstream WhatsApp bridge fix (WhatsApp closed connections with 405). |
 | 0058 | Isolation: on `/v1/chat/completions` a client-chosen session id could load another profile's conversation, because session ownership was looked up across every profile. A turn now adopts only its own profile's sessions. |
 | 0059 | Isolation: `skill_manage`'s not-found error named another profile that had a skill of that name, with its path. Not under multiplexing. |
+| 0060 | Isolation: the gateway's delivery ledger, shared by all profiles, kept each channel reply's text for 7 days after delivery. A settled reply now leaves only a digest. |
 
 Sent upstream so far, all open: [#164528](https://github.com/NousResearch/hermes-agent/pull/164528) (SQLite read
 pool), [#164529](https://github.com/NousResearch/hermes-agent/pull/164529) (config),

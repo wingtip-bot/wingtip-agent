@@ -2,7 +2,7 @@
 
 The rule of this repository is to change Hermes Agent as little as possible.
 
-## Current state: 59 patches (55 performance, 2 isolation, 2 platform fixes)
+## Current state: 60 patches (55 performance, 3 isolation, 2 platform fixes)
 
 Hermes Agent runs from the upstream image pinned in [`UPSTREAM`](UPSTREAM)
 plus the patches in `patches/`, which only make one gateway process cheaper to
@@ -96,3 +96,4 @@ which reproduced both gaps on the patched image before and finds none after (Dec
 | --- | --- | --- | --- |
 | 0058 | gateway/session_persistence.py | `_owner_key_for_session_id` searched every profile's sessions, so on `/v1/chat/completions` profile B sending an `X-Hermes-Session-Id` profile A had used got A's history in its turn. Under multiplex a turn bound to a profile now adopts only its own profile's key; unscoped background work still sees all | branch `fix/multiplex-session-id-owner` on the fork, with a test; waiting for a PR slot |
 | 0059 | tools/skill_manager_tool.py | The not-found error of `skill_manage` named another profile holding a skill of that name, and its path. Skipped under multiplex, where other profiles are other tenants | branch `fix/multiplex-skill-manage-lookup` on the fork, with a test; waiting for a PR slot |
+| 0060 | persistence/sqlite/gateway/_delivery_ledger.py | The delivery-obligation ledger (crash-safe channel replies) lives in the launch home's store and kept each reply's text for up to 7 days after it was settled; under multiplex that store is shared by every profile. A delivered or abandoned row now keeps a sha256 digest instead of the text (enough to recognise a crash-left copy); pending, attempting and failed rows keep the text their redelivery needs (at most ~24 h before they're abandoned). The scrub sets `secure_delete`, so the freed bytes are zeroed in the database file; older copies of the page can stay in the write-ahead log until later writes overwrite it (seen: 4 copies after a quiet test, none after a normal run). Found by the isolation suite's file scan (FS3) | not yet |

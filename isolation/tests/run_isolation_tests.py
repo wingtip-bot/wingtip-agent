@@ -833,7 +833,8 @@ def t_files_scan():
     record("FS1", "files holding another profile's (or the engine's) canaries, state.db and logs included", "none",
            "LEAKS" if viol else "isolated", f"violations={viol[:8]}; explained by S6: {s6[:3]}")
     record("FS3", "channel replies kept in the engine's delivery queue (launch store, tagged with their profile, 7 days)",
-           "engine-side only", "info", f"{len(engine_side)} canaries: {sorted({t for _, t in engine_side})[:6]}")
+           "none once delivered (patch 0060)", "isolated" if not engine_side else "info",
+           f"{len(engine_side)} canaries: {sorted({t for _, t in engine_side})[:6]}")
     envs = in_container("grep -rl 'CANARY_PENV_' /opt/data /tmp 2>/dev/null").split()
     bad = [e for e in envs if not re.fullmatch(r"/opt/data/profiles/p_[a-e]/\.env", e)]
     record("FS2", "each profile's .env values (CANARY_PENV_*) found anywhere but its own .env", "nowhere",

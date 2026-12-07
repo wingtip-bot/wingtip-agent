@@ -1,0 +1,178 @@
+From 9805825a2ba1726911e76542f32a7260d9e4c110 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 14:06:11 -0300
+Subject: [PATCH] wingtip: isolation: keep only a digest of a settled delivery
+ obligation's reply
+
+The delivery-obligation ledger lives in the launch home's store and keeps
+delivered and abandoned rows for days (retention prune). Under multiplex that
+store is shared by every served profile, so each channel reply's text stayed
+there, outside its profile's own home, long after it was sent. A settled row
+never sends again: it now keeps a sha256 digest instead of the text. Pending,
+attempting and failed rows keep the text their redelivery needs. The crash-left
+adoption matches the digest too, so a reply already delivered is still not
+adopted again. Rows settled before this change are scrubbed on the next write.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../sqlite/gateway/_delivery_ledger.py        | 35 +++++++++++++-
+ .../gateway/test_delivery_ledger_producer.py  |  2 +-
+ .../test_delivery_ledger_settled_text.py      | 47 +++++++++++++++++++
+ 3 files changed, 81 insertions(+), 3 deletions(-)
+ create mode 100644 tests/gateway/test_delivery_ledger_settled_text.py
+
+diff --git a/persistence/sqlite/gateway/_delivery_ledger.py b/persistence/sqlite/gateway/_delivery_ledger.py
+index 178cc0e680..282f74c921 100644
+--- a/persistence/sqlite/gateway/_delivery_ledger.py
++++ b/persistence/sqlite/gateway/_delivery_ledger.py
+@@ -7,6 +7,7 @@ previous owner stamp."""
+ 
+ from __future__ import annotations
+ 
++import hashlib
+ import sqlite3
+ import time
+ from collections.abc import Sequence
+@@ -53,9 +54,35 @@ def _ensure_obligations_table(conn) -> None:
+         add_column_if_missing(conn, "delivery_obligations", "adapter_profile", "adapter_profile TEXT")
+ 
+ 
++# A settled row (delivered or abandoned) keeps only a digest of the reply: nothing is ever sent from it again, and the
++# reply text is the user's conversation, which belongs in the profile's own store, not in the launch home's ledger
++# for the 7 days of retention. The digest still lets a crash-left reply that was already delivered be recognised.
++_SPENT = "\x00sha256:"
++
++
++def _spent(content: str) -> str:
++    return _SPENT + hashlib.sha256((content or "").encode("utf-8", "replace")).hexdigest()
++
++
++def _scrub_settled(conn, obligation_id: Optional[str] = None) -> None:
++    """Replace the reply text of settled rows (one, or all) by its digest, on the caller's open connection."""
++    sql = ("SELECT obligation_id, content FROM delivery_obligations WHERE state IN ('delivered', 'abandoned') "
++           "AND substr(content, 1, ?) != ?")
++    params: tuple = (len(_SPENT), _SPENT)
++    if obligation_id is not None:
++        sql, params = sql + " AND obligation_id = ?", params + (obligation_id,)
++    rows = conn.execute(sql, params).fetchall()
++    if rows:
++        # Zero the freed bytes too, so the text doesn't linger in the database file's free space.
++        conn.execute("PRAGMA secure_delete=ON")
++    for oid, content in rows:
++        conn.execute("UPDATE delivery_obligations SET content=? WHERE obligation_id=?", (_spent(content), oid))
++
++
+ # Drops settled rows past retention, then the oldest rows over the row cap, settled ones first.
+ def _prune_unlocked(conn, now: float) -> None:
+     """Retention DELETEs on the caller's open connection; must run inside the caller's transaction."""
++    _scrub_settled(conn)
+     conn.execute(
+         """DELETE FROM delivery_obligations
+            WHERE state IN ('delivered', 'abandoned') AND updated_at < ?""", (now - OBLIGATION_RETENTION_SECONDS,))
+@@ -138,10 +165,10 @@ class DeliveryObligationVerbs:
+                     owner_pid, owner_started_at, adapter_profile)
+                    SELECT ?, ?, ?, ?, ?, ?, 'attempting', 0, ?, ?, NULL, NULL, ?
+                    WHERE NOT EXISTS (SELECT 1 FROM delivery_obligations
+-                                     WHERE session_key = ? AND content = ? AND created_at >= ?)""",
++                                     WHERE session_key = ? AND content IN (?, ?) AND created_at >= ?)""",
+                 (obligation_id, session_key, platform, str(chat_id), str(thread_id) if thread_id else None,
+                  content, now, now, str(adapter_profile).strip() if adapter_profile else "default",
+-                 session_key, content, since))
++                 session_key, content, _spent(content), since))
+         with translated():
+             self._obligation_write(_do)
+ 
+@@ -153,6 +180,8 @@ class DeliveryObligationVerbs:
+                    SET state=?, updated_at=?, last_error=?
+                    WHERE obligation_id=?""",
+                 (state, time.time(), error[:500] if error else None, obligation_id))
++            if state in ("delivered", "abandoned"):
++                _scrub_settled(conn, obligation_id)
+         with translated():
+             self._obligation_write(_do)
+ 
+@@ -212,6 +241,7 @@ class DeliveryObligationVerbs:
+                     conn.execute(
+                         """UPDATE delivery_obligations
+                            SET state='abandoned', updated_at=? WHERE obligation_id=?""", (now, oid))
++                    _scrub_settled(conn, oid)
+                     continue
+                 if ((deliverable_platforms is not None and platform not in deliverable_platforms)
+                         or (deliverable_targets is not None
+@@ -289,6 +319,7 @@ class DeliveryObligationVerbs:
+                            SET state='abandoned', updated_at=?
+                            WHERE obligation_id=? AND state='failed'
+                              AND owner_pid IS ? AND owner_started_at IS ?""", owner_guard)
++                    _scrub_settled(conn, oid)
+                     continue
+                 if now < item.not_before:
+                     continue  # the platform's wait or the backoff has not passed
+diff --git a/tests/gateway/test_delivery_ledger_producer.py b/tests/gateway/test_delivery_ledger_producer.py
+index c247823f8f..5970a16a2e 100644
+--- a/tests/gateway/test_delivery_ledger_producer.py
++++ b/tests/gateway/test_delivery_ledger_producer.py
+@@ -124,7 +124,7 @@ class TestProducerHook:
+         rows = _rows()
+         assert len(rows) == 1
+         assert rows[0][1] == "delivered"
+-        assert rows[0][2] == "final answer"
++        assert rows[0][2].startswith("\x00sha256:")      # settled: only a digest of the reply stays
+ 
+     @pytest.mark.asyncio
+     async def test_send_failure_leaves_failed_row(self):
+diff --git a/tests/gateway/test_delivery_ledger_settled_text.py b/tests/gateway/test_delivery_ledger_settled_text.py
+new file mode 100644
+index 0000000000..c0a3bd1443
+--- /dev/null
++++ b/tests/gateway/test_delivery_ledger_settled_text.py
+@@ -0,0 +1,47 @@
++"""A settled delivery obligation keeps only a digest of the reply.
++
++The ledger lives in the launch home's store and keeps settled rows for days. Under multiplexing that store is shared
++by every served profile, so a reply's text stayed there, outside the profile's own home, long after it was sent. Only
++a pending, attempting or failed row needs the text (to send it again); a delivered or abandoned one keeps a digest,
++enough to recognise the same reply if a crash-left copy is adopted later."""
++
++from gateway import delivery_ledger as dl
++from tests.gateway.test_delivery_ledger import _execute, _fresh_db, _record, _row  # noqa: F401  (autouse fixture)
++
++TEXT = "the final answer CANARY_SECRET"
++
++
++def test_delivered_reply_text_is_not_kept():
++    _record(content=TEXT)
++    assert _row("ob-1")["content"] == TEXT                      # pending: kept, it may have to be sent again
++    dl.mark_attempting("ob-1")
++    assert _row("ob-1")["content"] == TEXT
++    dl.mark_delivered("ob-1")
++    row = _row("ob-1")
++    assert row["state"] == "delivered" and "CANARY_SECRET" not in row["content"]
++
++
++def test_failed_reply_keeps_its_text_until_abandoned():
++    _record(platform="telegram", content=TEXT)
++    dl.mark_failed("ob-1", "send_path_degraded")
++    assert _row("ob-1")["content"] == TEXT                      # still owed: the retry needs it
++    _execute("UPDATE delivery_obligations SET attempts=? WHERE obligation_id=?", (dl.MAX_ATTEMPTS, "ob-1"))
++    assert dl.sweep_failed_for_runtime("telegram") == []
++    row = _row("ob-1")
++    assert row["state"] == "abandoned" and "CANARY_SECRET" not in row["content"]
++
++
++def test_rows_settled_before_are_scrubbed_on_the_next_write():
++    _record(content=TEXT)
++    _execute("UPDATE delivery_obligations SET state='delivered' WHERE obligation_id='ob-1'")   # an old row
++    _record(oid="ob-2", content="another reply")                 # any record prunes and scrubs
++    assert "CANARY_SECRET" not in _row("ob-1")["content"]
++    assert _row("ob-2")["content"] == "another reply"
++
++
++def test_a_delivered_reply_is_not_adopted_again_after_a_crash():
++    _record(content=TEXT, session_key="agent:main:telegram:dm:7")
++    dl.mark_delivered("ob-1")
++    dl.record_crash_left_reply(obligation_id="ob-crash", session_key="agent:main:telegram:dm:7", platform="telegram",
++                               chat_id="7", thread_id=None, content=TEXT, since=0.0)
++    assert _row("ob-crash") is None                              # recognised by its digest: no duplicate send
+-- 
+2.53.0
+

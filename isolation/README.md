@@ -59,6 +59,7 @@ isolation/bin/isolation-gate.sh hermes-wingtip:dev
   profile's browser results.
 - **Dec 7, 2026, with patches 0058-0059:** S6, S6b and K3 fixed; the gate passes with no accepted findings.
 - **Dec 7, 2026, channels:** Telegram in webhook mode added (T1-T5): no leak. The file scan found each profile's channel replies in the gateway's delivery queue, in the launch profile's `state.db` (FS3): engine-side bookkeeping tagged with the owner and pruned after 7 days, not readable by any agent, but customer content outside the agent's own home. Gate: 86 tests, 0 leaks.
+- **Dec 7, 2026, patch 0060:** a settled delivery keeps only a digest, and the freed bytes are zeroed (`secure_delete`): FS3 and the raw file scan find nothing. Gate on the 60-patch image: 86 tests, 0 leaks. Old page copies can stay in the store's write-ahead log until later writes reuse it.
 
 Channels not covered yet: WhatsApp Business (its Graph API URL is fixed in Hermes, so it can't be pointed at a fake) and socket channels (Discord, Slack).
 
