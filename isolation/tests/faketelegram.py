@@ -29,7 +29,9 @@ class H(BaseHTTPRequestHandler):
         m = PATH.match(self.path)
         token, method = (m.group(1), m.group(2)) if m else ("", "")
         with LOCK, open(LOGFILE, "a") as f:
-            f.write(json.dumps({"ts": time.time(), "token": token, "method": method, "body": body}) + "\n")
+            f.write(json.dumps({"ts": time.time(), "token": token, "method": method, "body": body,
+                                "canaries": sorted({c.decode() for c in re.findall(rb"CANARY_[A-Z0-9_]+", raw)}),
+                                "bytes": len(raw)}) + "\n")
         bot_id = abs(hash(token)) % 10**9
         if method == "getMe":
             result = {"id": bot_id, "is_bot": True, "first_name": "bot", "username": f"bot{bot_id}",

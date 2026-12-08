@@ -1,0 +1,86 @@
+From deb47aed61a453c993f5df65d17d84faa89388a1 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 09:42:16 -0300
+Subject: [PATCH] wingtip: isolation: optionally truncate the WAL after a
+ delivery is scrubbed
+
+Patch 0060 replaces a settled delivery's reply text with a digest and zeroes the freed bytes
+in the database file, but older copies of the page stay in the write-ahead log until later
+writes overwrite it; Wingtip's isolation file scan found one in the launch home's state.db-wal.
+With HERMES_LEDGER_TRUNCATE_WAL=1, settling a delivery runs a TRUNCATE checkpoint on the
+store's writer (best effort: busy readers leave it for the next one), so the text leaves the
+-wal file too. Default unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ persistence/sqlite/authority/coordination.py     |  7 +++++++
+ persistence/sqlite/gateway/_delivery_ledger.py   | 16 ++++++++++++++++
+ .../gateway/test_delivery_ledger_settled_text.py | 10 ++++++++++
+ 3 files changed, 33 insertions(+)
+
+diff --git a/persistence/sqlite/authority/coordination.py b/persistence/sqlite/authority/coordination.py
+index 0296d7bc9a..9c761e1db2 100644
+--- a/persistence/sqlite/authority/coordination.py
++++ b/persistence/sqlite/authority/coordination.py
+@@ -143,6 +143,13 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
+         """One ledger transaction on the store's writer (BEGIN IMMEDIATE) with the ledgers' lock wait."""
+         return self._store.holder()._execute_write(fn, patience_s=LEDGER_PATIENCE_S)
+ 
++    def _ledger_checkpoint(self) -> None:
++        """A TRUNCATE checkpoint on the store's writer (see DeliveryObligationVerbs._ledger_compact)."""
++        holder = self._store.holder()
++        with holder._lock:
++            if holder._conn is not None:
++                holder._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
++
+     def _ledger_read(self, read):
+         """``read(conn)`` on a read connection with the ledgers' lock wait."""
+         with self._store.holder()._read_ctx_with_timeout(LEDGER_PATIENCE_S) as conn:
+diff --git a/persistence/sqlite/gateway/_delivery_ledger.py b/persistence/sqlite/gateway/_delivery_ledger.py
+index 282f74c921..d7fc25f60d 100644
+--- a/persistence/sqlite/gateway/_delivery_ledger.py
++++ b/persistence/sqlite/gateway/_delivery_ledger.py
+@@ -184,6 +184,22 @@ class DeliveryObligationVerbs:
+                 _scrub_settled(conn, obligation_id)
+         with translated():
+             self._obligation_write(_do)
++        if state in ("delivered", "abandoned"):
++            self._ledger_compact()
++
++    def _ledger_compact(self) -> None:
++        """With ``HERMES_LEDGER_TRUNCATE_WAL=1``, a TRUNCATE checkpoint after a reply is scrubbed, so the reply text
++        doesn't stay in the write-ahead log either. Best effort (busy readers leave it for next time); a no-op
++        unless the repository provides ``_ledger_checkpoint``."""
++        import os
++        if os.environ.get("HERMES_LEDGER_TRUNCATE_WAL", "").strip().lower() not in ("1", "true", "yes", "on"):
++            return
++        checkpoint = getattr(self, "_ledger_checkpoint", None)
++        if checkpoint is not None:
++            try:
++                checkpoint()
++            except Exception:  # health: allow BLE001 -- the delivery is settled; compaction is best effort
++                pass
+ 
+     def mark_obligation_attempting(self, *, obligation_id: str) -> None:
+         self._update_state(obligation_id, "attempting")
+diff --git a/tests/gateway/test_delivery_ledger_settled_text.py b/tests/gateway/test_delivery_ledger_settled_text.py
+index c0a3bd1443..b2edf79bf3 100644
+--- a/tests/gateway/test_delivery_ledger_settled_text.py
++++ b/tests/gateway/test_delivery_ledger_settled_text.py
+@@ -45,3 +45,13 @@ def test_a_delivered_reply_is_not_adopted_again_after_a_crash():
+     dl.record_crash_left_reply(obligation_id="ob-crash", session_key="agent:main:telegram:dm:7", platform="telegram",
+                                chat_id="7", thread_id=None, content=TEXT, since=0.0)
+     assert _row("ob-crash") is None                              # recognised by its digest: no duplicate send
++
++
++def test_with_truncate_wal_the_text_leaves_the_write_ahead_log_too(tmp_path, monkeypatch):
++    """HERMES_LEDGER_TRUNCATE_WAL=1: after a delivery the store's WAL is checkpointed and truncated, so the reply's
++    bytes don't stay in the -wal file (found by Wingtip's isolation file scan)."""
++    monkeypatch.setenv("HERMES_LEDGER_TRUNCATE_WAL", "1")
++    _record(content=TEXT)
++    dl.mark_delivered("ob-1")
++    files = [p for p in (tmp_path / ".hermes").rglob("state.db*") if p.is_file()]
++    assert files and not any(b"CANARY_SECRET" in p.read_bytes() for p in files), [str(p) for p in files]
+-- 
+2.53.0
+

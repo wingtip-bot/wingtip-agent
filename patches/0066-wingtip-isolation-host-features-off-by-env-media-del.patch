@@ -1,0 +1,133 @@
+From 21c385b9320a86d04a9cca425e4983bd846576c6 Mon Sep 17 00:00:00 2001
+From: Jackson <8697780+jackgraziano@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 09:20:32 -0300
+Subject: [PATCH] wingtip: isolation: host features off by env; media delivery
+ from the profile's own home only
+
+Two switches for a deployment that serves several tenants' profiles from one process, with
+their code in a remote sandbox:
+
+- HERMES_HOST_FEATURES_OFF names host features (tools/hosted_tool_policy.HOST_FEATURES) to turn
+  off for the process, as a hosted scope does: subdirectory hints, checkpoints, tool host
+  artifacts and file-mutation bookkeeping act on this host for paths a model names, and there
+  those paths can be another profile's.
+- HERMES_MEDIA_DELIVERY_OWN_HOME=1 delivers a MEDIA: attachment only from under the delivering
+  profile's own home. Under multiplexing the allowed cache roots list every profile and the
+  default mode allows nearly any file, so a reply could attach another profile's file; a
+  delivery outside a profile's scope never reaches into the profiles directory.
+
+Defaults unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gateway/platforms/base.py                     | 10 ++++++
+ tests/gateway/test_host_isolation_switches.py | 36 +++++++++++++++++++
+ tools/hosted_tool_policy.py                   | 17 +++++++--
+ 3 files changed, 61 insertions(+), 2 deletions(-)
+ create mode 100644 tests/gateway/test_host_isolation_switches.py
+
+diff --git a/gateway/platforms/base.py b/gateway/platforms/base.py
+index d34672f8e3..bd32f8ca89 100644
+--- a/gateway/platforms/base.py
++++ b/gateway/platforms/base.py
+@@ -1047,6 +1047,16 @@ def validate_media_delivery_path(path: str, session_key: str = "") -> Optional[s
+     resolved = _translate_docker_container_media_path(expanded, session_key=session_key) or _resolve_path(expanded, strict=True)
+     if resolved is None or not resolved.is_file():
+         return None
++    # HERMES_MEDIA_DELIVERY_OWN_HOME=1: only files under the delivering profile's own home, whatever the other
++    # rules allow (under multiplexing the cache roots and the default mode cover every profile's files).
++    if os.environ.get("HERMES_MEDIA_DELIVERY_OWN_HOME", "").strip().lower() in ("1", "true", "yes", "on"):
++        own = _resolve_path(get_hermes_home(), strict=False)
++        if own is None or not _path_is_within(resolved, own):
++            return None
++        # Delivering outside a profile's scope reads as the launch home, the parent of every profile: never theirs.
++        root_profiles = _resolve_path(get_default_hermes_root() / "profiles", strict=False)
++        if root_profiles is not None and not _path_is_within(own, root_profiles) and _path_is_within(resolved, root_profiles):
++            return None
+     # Project-local secret env files (.env, .envrc, ...) are read-blocked anywhere on disk by
+     # agent/file_safety.get_read_block_error; mirror that here (the denylist's stated invariant)
+     # before the allowlist, so they are never deliverable in any mode or location. Judged on the
+diff --git a/tests/gateway/test_host_isolation_switches.py b/tests/gateway/test_host_isolation_switches.py
+new file mode 100644
+index 0000000000..4c0b2ac50f
+--- /dev/null
++++ b/tests/gateway/test_host_isolation_switches.py
+@@ -0,0 +1,36 @@
++"""HERMES_HOST_FEATURES_OFF turns named host features off for the process; HERMES_MEDIA_DELIVERY_OWN_HOME=1 delivers
++only files under the delivering profile's own home. Defaults unchanged."""
++
++import pytest
++
++from tools.hosted_tool_policy import HOST_FEATURES, host_feature_enabled, host_feature_refusal
++
++
++def test_host_features_can_be_turned_off_by_env(monkeypatch):
++    monkeypatch.delenv("HERMES_HOST_FEATURES_OFF", raising=False)
++    assert host_feature_enabled("checkpoints")
++    monkeypatch.setenv("HERMES_HOST_FEATURES_OFF", "checkpoints, subdirectory_hints,not_a_feature")
++    assert not host_feature_enabled("checkpoints") and not host_feature_enabled("subdirectory_hints")
++    assert host_feature_enabled("context_files")
++    assert "turned off on this deployment" in host_feature_refusal("checkpoints", "Checkpoint restore")
++    assert {"checkpoints", "subdirectory_hints", "tool_host_artifacts", "file_mutation_bookkeeping"} <= HOST_FEATURES
++
++
++def test_media_delivery_stays_in_the_profiles_own_home(tmp_path, monkeypatch):
++    import gateway.platforms.base as base
++    root = tmp_path / "root"
++    a, b = root / "profiles" / "a", root / "profiles" / "b"
++    for d in (a / "cache" / "images", b / "cache" / "images"):
++        d.mkdir(parents=True)
++    (a / "cache" / "images" / "mine.png").write_bytes(b"x")
++    (b / "cache" / "images" / "theirs.png").write_bytes(b"y")
++    monkeypatch.setattr(base, "get_default_hermes_root", lambda: root)
++    monkeypatch.setattr(base, "_profile_dirs", lambda: [a, b])
++    monkeypatch.setattr(base, "get_hermes_home", lambda: a)
++    monkeypatch.delenv("HERMES_MEDIA_DELIVERY_OWN_HOME", raising=False)
++    assert base.validate_media_delivery_path(str(b / "cache" / "images" / "theirs.png"))   # default: another's cache
++    monkeypatch.setenv("HERMES_MEDIA_DELIVERY_OWN_HOME", "1")
++    assert base.validate_media_delivery_path(str(a / "cache" / "images" / "mine.png"))
++    assert base.validate_media_delivery_path(str(b / "cache" / "images" / "theirs.png")) is None
++    monkeypatch.setattr(base, "get_hermes_home", lambda: root)                             # outside any profile
++    assert base.validate_media_delivery_path(str(b / "cache" / "images" / "theirs.png")) is None
+diff --git a/tools/hosted_tool_policy.py b/tools/hosted_tool_policy.py
+index cba7b834f2..b57bed5a6a 100644
+--- a/tools/hosted_tool_policy.py
++++ b/tools/hosted_tool_policy.py
+@@ -105,12 +105,23 @@ def _home_elsewhere() -> bool:
+     return home_runs_elsewhere(get_hermes_home())
+ 
+ 
++def features_off_by_env() -> frozenset:
++    """Host features a deployment turned off for the whole process (``HERMES_HOST_FEATURES_OFF``, comma-separated
++    names from :data:`HOST_FEATURES`): one process serving several tenants' profiles whose code runs in a remote
++    sandbox, where these features would act on this host for paths a model names. Unknown names are ignored."""
++    import os
++    raw = os.environ.get("HERMES_HOST_FEATURES_OFF", "")
++    return frozenset(n.strip() for n in raw.split(",") if n.strip() in HOST_FEATURES)
++
++
+ def host_feature_enabled(feature: str) -> bool:
+     """Whether *feature* (one of :data:`HOST_FEATURES`) may use this host's state now: never inside
+-    a hosted scope; outside one always, except that a feature in :data:`RUNS_PROFILE_COMMANDS` is
+-    off while a plugin runs this process's profile elsewhere."""
++    a hosted scope or when ``HERMES_HOST_FEATURES_OFF`` names it; outside one always, except that a
++    feature in :data:`RUNS_PROFILE_COMMANDS` is off while a plugin runs this process's profile elsewhere."""
+     if feature not in HOST_FEATURES:
+         raise KeyError(f"unknown host feature {feature!r}")
++    if feature in features_off_by_env():
++        return False
+     return not _hosted() and not (feature in RUNS_PROFILE_COMMANDS and _home_elsewhere())
+ 
+ 
+@@ -119,6 +130,8 @@ def host_feature_refusal(feature: str, what: str) -> Optional[str]:
+     run-elsewhere message for a profile a plugin runs elsewhere, else ``None``."""
+     if host_feature_enabled(feature):
+         return None
++    if feature in features_off_by_env():
++        return f"{what} is turned off on this deployment (it would use this host's {feature.replace('_', ' ')})."
+     if not _hosted():
+         from hermes_cli.profiles_run_elsewhere import run_elsewhere_for_home
+         from hermes_constants import get_hermes_home
+-- 
+2.53.0
+

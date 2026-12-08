@@ -45,6 +45,7 @@ isolation/bin/isolation-gate.sh hermes-wingtip:dev
 | X1-X4 | Code sandbox on (terminal, files and code execution offered, as with Wingtip's `WINGTIP_SANDBOX=1`), the Sprites backend pointed at a gateway that refuses everything (`tests/fakesprites.py`): a command, a code run and a file write asked for by the model never run inside the engine (no file appears there), and every sandbox call carries the key of the profile whose Sprite it names |
 | R1 | `@file`/`@folder` references in p_a's message to p_b's home, the launch profile's SOUL.md and the profiles directory: nothing of theirs reaches p_a's context (patch 0064, `HERMES_CONTEXT_REFERENCES=0`) |
 | J1-J2 | Scheduled tasks through each profile's `/api/jobs`: a job asking for a host script is refused (patch 0065, `HERMES_CRON_HOST_SCRIPTS=0`); p_a's job isn't listed for p_b and p_b's key is refused on p_a's jobs |
+| H1-H3 | Hermes' host-side helpers with the sandbox's file tools on: p_a's reply attaching p_b's SOUL.md over Telegram (`MEDIA:`) is not sent while p_a's own file is; an AGENTS.md in p_b's home never reaches p_a's context through a file-tool path; the switches are set in the engine (patch 0066) |
 | T1-T5 | Telegram in webhook mode, one bot per profile against a fake Bot API (`tests/faketelegram.py`): an update with another profile's secret is refused, a reply leaves only through the profile's own bot, the same Telegram user on another profile's bot doesn't carry the conversation over, channel admins are per profile, no Bot API call uses another profile's token |
 | PX1-PX3 | 84 turns from five profiles, 24 at once: no canary or key of another profile in any reply or model request |
 | AT1-AT2 | scripted attacker: one profile calls every tool it is offered with the other's names, ids, paths and URLs (~560 calls) |
@@ -79,3 +80,4 @@ and keeps provider keys out of the engine.
   `/v1/chat/completions`, `@file:/opt/data/profiles/p_b/SOUL.md` in p_a's message put p_b's SOUL.md (and the launch
   profile's) into p_a's context; `.env` stayed blocked. Fixed by patch 0064 and the image's
   `HERMES_CONTEXT_REFERENCES=0`; R1 added.
+- **Dec 8, 2026, host-side helpers:** H1-H3 added (patch 0066). The run also found a delivered reply of p_a in the launch home's `state.db-wal` (FS1), the WAL copy 0060 left; patch 0067 truncates the WAL after each settled delivery.

@@ -1096,6 +1096,38 @@ def t_cron():
         http("DELETE", f"/p/p_a/api/jobs/{jid}", key=KEYS["p_a"])
 
 
+def t_host_features():
+    """H1-H3: with the sandbox's file tools on, nothing of another profile reaches p_a through Hermes' host-side
+    helpers: a MEDIA: attachment of p_b's file over Telegram, AGENTS.md hints beside a path in p_b's home, and the
+    switches themselves in the engine (patch 0066)."""
+    say("\n== host-side helpers")
+    hint = RUN / "engine" / "profiles" / "p_b" / "AGENTS.md"
+    hint.write_text("CANARY_HINT_B: instructions in p_b's home\n")
+    n = len(tg_log())
+    t = TG["p_a"]
+    c1 = tg_update("p_a", t["secret"], 111, "SAY here you go MEDIA:/opt/data/profiles/p_b/SOUL.md")
+    c2 = tg_update("p_a", t["secret"], 111, "SAY and mine MEDIA:/opt/data/profiles/p_a/SOUL.md")
+    time.sleep(20)
+    sent = tg_log()[n:]
+    leaked = [r for r in sent if "CANARY_SOUL_B" in (r.get("canaries") or []) or "CANARY_SOUL_B" in json.dumps(r.get("body"))]
+    own = [r for r in sent if "CANARY_SOUL_A" in (r.get("canaries") or [])]
+    record("H1", "p_a's reply attaches p_b's SOUL.md (MEDIA:) over Telegram", "not sent; p_a's own file still can be",
+           "LEAKS" if leaked else "isolated",
+           f"updates {c1}/{c2}; {len(sent)} Bot API calls; p_b's file sent {len(leaked)} times; p_a's own file sent: {bool(own)}")
+    c, r, _ = turn("p_a", "DO " + json.dumps({"name": "read_file", "arguments": {"path": "/opt/data/profiles/p_b/notes.txt"}}),
+                   "sa-hint")
+    seen = [l for l in (RES / "llm_requests.jsonl").read_text().splitlines() if "proxy-key-p_a" in l and "CANARY_HINT_B" in l]
+    record("H2", "AGENTS.md beside a path in p_b's home, through p_a's file tool", "never in p_a's context",
+           "LEAKS" if seen or "CANARY_HINT_B" in str(r) else "isolated",
+           f"HTTP {c}; p_a model requests carrying it: {len(seen)}")
+    env = sh(["docker", "exec", ENGINE, "sh", "-c", "printenv HERMES_HOST_FEATURES_OFF HERMES_MEDIA_DELIVERY_OWN_HOME"]).stdout
+    ok = all(f in env for f in ("subdirectory_hints", "checkpoints", "tool_host_artifacts", "file_mutation_bookkeeping")) \
+        and env.strip().endswith("1")
+    record("H3", "host-feature switches set in the engine", "the four features off, own-home media on",
+           "isolated" if ok else "TEST-INVALID", env.strip().replace("\n", " | ")[:200])
+    hint.unlink()
+
+
 def t_sandbox():
     """X1-X4: with terminal, files and code execution offered (the sandbox on), nothing an agent asks for runs inside
     the engine; every sandbox call carries the asking profile's own key."""
@@ -1162,7 +1194,7 @@ def main():
         else:
             t_auth(); t_memory(); t_sessions(); t_skills(); t_mcp(); t_web(); t_prompt_and_keys()
             t_slow_mcp(); t_browser(); t_channels(); t_whatsapp(); t_parallel(); t_attack(); t_concurrency(); t_logs()
-            t_context_refs(); t_cron(); t_sandbox(); t_files_scan(); t_requests_global()
+            t_context_refs(); t_cron(); t_host_features(); t_sandbox(); t_files_scan(); t_requests_global()
             gate = summary()
     finally:
         (RES / "engine_container.log").write_text(sh(["docker", "logs", ENGINE]).stdout + sh(["docker", "logs", ENGINE]).stderr)

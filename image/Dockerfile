@@ -17,6 +17,12 @@ ENV S6_PROFILE_GATEWAY_SCANDIR=/tmp/hermes-slots-unwatched
 ENV HERMES_CONTEXT_REFERENCES=0
 # Cron jobs carry a prompt; no script, monitor script or workdir runs or is read on the host (patch 0065).
 ENV HERMES_CRON_HOST_SCRIPTS=0
+# Host features that act on this host for paths a model names (another profile's, under multiplexing), and media
+# attachments only from the delivering profile's own home (patch 0066).
+ENV HERMES_HOST_FEATURES_OFF=subdirectory_hints,checkpoints,tool_host_artifacts,file_mutation_bookkeeping,workspace_snapshot,context_references
+ENV HERMES_MEDIA_DELIVERY_OWN_HOME=1
+# A delivered channel reply leaves the launch home's write-ahead log too, not only the database (patch 0067).
+ENV HERMES_LEDGER_TRUNCATE_WAL=1
 
 # Our patches, applied in order; the build fails if one does not apply. Test files are not in the image.
 COPY patches/ /tmp/wingtip-patches/

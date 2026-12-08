@@ -18,6 +18,7 @@ LOCK = threading.Lock()
 CANARY = re.compile(r"CANARY_[A-Z0-9_]+")
 DO = re.compile(r"DO\s+(\{.*\})", re.S)
 SLEEP = re.compile(r"SLEEP\s+(\d+)")
+SAY = re.compile(r"SAY\s+(.+)", re.S)   # final answer is exactly the rest of the message (MEDIA: tags, ...)
 
 
 def text_of(content):
@@ -93,7 +94,8 @@ class H(BaseHTTPRequestHandler):
             if s:
                 time.sleep(int(s.group(1)))
             if tool_call is None:
-                reply = "ok " + " ".join(sorted(set(CANARY.findall(ut))))
+                say_m = SAY.search(ut)
+                reply = say_m.group(1).strip() if say_m else "ok " + " ".join(sorted(set(CANARY.findall(ut))))
         rec["tool_call"] = tool_call["function"] if tool_call else None
         log(rec)
         usage = {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
