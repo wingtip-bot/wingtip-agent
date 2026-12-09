@@ -19,8 +19,14 @@ ENV HERMES_CONTEXT_REFERENCES=0
 # Cron jobs carry a prompt; no script, monitor script or workdir runs or is read on the host (patch 0065).
 ENV HERMES_CRON_HOST_SCRIPTS=0
 # Host features that act on this host for paths a model names (another profile's, under multiplexing), and media
-# attachments only from the delivering profile's own home (patch 0066).
-ENV HERMES_HOST_FEATURES_OFF=subdirectory_hints,checkpoints,tool_host_artifacts,file_mutation_bookkeeping,workspace_snapshot,context_references
+# attachments only from the delivering profile's own home (patch 0066). 1.0 "Olympus" widened
+# tools.context.HOST_FEATURES; this is the process-wide backstop for every one that could run or write on the host
+# instead of reading the calling profile's own home. The host-command runners (skill_inline_shell, shell_hooks,
+# mcp_stdio, cron_scripts) are also blocked per profile (config skills.inline_shell:false, url-only MCP,
+# cron_mode:deny + HERMES_CRON_HOST_SCRIPTS=0) — listed here too as defence in depth. Kept ON: the profile-own-home
+# reads the agent needs (context_files for its own SOUL.md, builtin_memory, session_recall, skills,
+# media_processing/delivery, transcription, background_review, delegation).
+ENV HERMES_HOST_FEATURES_OFF=subdirectory_hints,checkpoints,tool_host_artifacts,file_mutation_bookkeeping,workspace_snapshot,context_references,skill_inline_shell,shell_hooks,mcp_stdio,cron_scripts,backend_probe,trajectory_export
 ENV HERMES_MEDIA_DELIVERY_OWN_HOME=1
 # A delivered channel reply leaves the launch home's write-ahead log too, not only the database (patch 0067).
 ENV HERMES_LEDGER_TRUNCATE_WAL=1
