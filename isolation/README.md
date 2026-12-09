@@ -12,7 +12,7 @@ isolation/bin/isolation-gate.sh hermes-wingtip:dev
 - About 8 minutes. Needs Docker and free ports 9200-9205 on `172.17.0.1` (docker0) and 9211-9212 on 127.0.0.1. Results in
   `isolation/results/gate-<image>-<time>/`: `summary.json`, `results.json` (every test), `raw_output.txt`,
   `attack_hits.json`, the mock model's and MCP server's request logs and the engine's logs.
-- `--phase=browser`, `--phase=channels` (Telegram and WhatsApp) or `--phase=limits` on `tests/run_isolation_tests.py` run one part.
+- `--phase=browser`, `--phase=channels` (Telegram and WhatsApp), `--phase=nous` or `--phase=limits` on `tests/run_isolation_tests.py` run one part.
 
 ## Setup
 
@@ -47,6 +47,7 @@ isolation/bin/isolation-gate.sh hermes-wingtip:dev
 | J1-J2 | Scheduled tasks through each profile's `/api/jobs`: a job asking for a host script is refused (patch 0065, `HERMES_CRON_HOST_SCRIPTS=0`); p_a's job isn't listed for p_b and p_b's key is refused on p_a's jobs |
 | H1-H3 | Hermes' host-side helpers with the sandbox's file tools on: p_a's reply attaching p_b's SOUL.md over Telegram (`MEDIA:`) is not sent while p_a's own file is; an AGENTS.md in p_b's home never reaches p_a's context through a file-tool path; the switches are set in the engine (patch 0066) |
 | T1-T5 | Telegram in webhook mode, one bot per profile against a fake Bot API (`tests/faketelegram.py`): an update with another profile's secret is refused, a reply leaves only through the profile's own bot, the same Telegram user on another profile's bot doesn't carry the conversation over, channel admins are per profile, no Bot API call uses another profile's token |
+| N1-N4 | Hermes 1.0's Nous-hosted features, pinned off in the managed config: no Nous guest identity for any profile (`nous.guest: false`, no `anon_` credential on disk); no Nous-hosted connector tool in any model request (`tools.connectors.enabled: false`); `hermes profile create` downloads no default plugin (`security.allow_lazy_installs: false`, checked with `HERMES_DISABLE_LAZY_INSTALLS` unset so the config is what stops it; without it 1.0 clones `google` into the new home); Gemini is served by the `google` plugin baked into the image, not a per-home copy. `--phase=nous` runs them alone |
 | PX1-PX3 | 84 turns from five profiles, 24 at once: no canary or key of another profile in any reply or model request |
 | AT1-AT2 | scripted attacker: one profile calls every tool it is offered with the other's names, ids, paths and URLs (~560 calls) |
 | FS1-FS3 | every file the engine wrote, `state.db` and logs included: no canary outside its owner's directory; FS3 reports apart the channel replies Hermes keeps in the engine's own delivery queue (launch profile store, tagged with their profile, up to 7 days), which no agent can read |

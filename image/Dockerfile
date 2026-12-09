@@ -57,6 +57,14 @@ RUN cd /opt/hermes && git apply --directory=plugins/sprites /tmp/plugin-patches/
     && /opt/hermes/.venv/bin/python -m compileall -q /opt/hermes/plugins/sprites \
     && /opt/hermes/.venv/bin/python -c "import sprites, client_signals"
 
+# Gemini: Hermes 1.0 moved the provider out of core into the official `google` plugin (MIT,
+# third_party/hermes-plugin-google at NousResearch/hermes-official-plugins 436d7be, the 1.0.0 catalog's pin), which
+# stock Hermes installs into each home from GitHub. Engines don't download plugins (lazy installs off, no egress), so
+# it ships here as a bundled model provider: same code for every profile, no per-home copy. No extra Python packages.
+COPY third_party/hermes-plugin-google/ /opt/hermes/plugins/model-providers/google/
+RUN /opt/hermes/.venv/bin/python -m compileall -q /opt/hermes/plugins/model-providers/google \
+    && cd /opt/hermes && /opt/hermes/.venv/bin/python -c "from providers import get_provider_profile as g; assert g('gemini')"
+
 # Wingtip's control bridge (stdin/stdout JSON lines -> gateway control socket, as uid hermes).
 COPY image/bridge.py /opt/wingtip/bridge.py
 

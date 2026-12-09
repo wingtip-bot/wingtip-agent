@@ -42,6 +42,12 @@ web:
 tools:
   tool_search:
     enabled: "off"
+  connectors:
+    enabled: false
+nous:
+  guest: false
+security:
+  allow_lazy_installs: false
 auxiliary:
   title_generation:
     model_upgrade_enabled: false
