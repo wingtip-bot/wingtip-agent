@@ -16,11 +16,13 @@ were re-ported into `../patches/` and recovered ~87% of that — CPU/turn from ~
 old fixed ceiling made almost every read reopen a connection under many profiles), 0005, 0011,
 0012, 0019, 0020, **0038** (session runtime-counters), 0045.
 
-What remains here is the long tail: per-turn session/config reads that need a real re-port onto
-1.0's refactored code (**0024** row→dict, **0034** config-signature window, **0037** revalidation
-window, **0047** routing columns), per-load/rare optimizations, and the WhatsApp Web/Baileys
-bridge (not offered under multiplexing). Re-port the per-turn ones next if load on the real host
-still shows a gap worth closing.
+A second load test (Dec 9) then showed the residual ~24% CPU/turn gap is **not** recoverable from
+what is left here: 1.0 adopted the per-turn optimizations upstream itself. Confirmed **superseded
+by 1.0** (dead — do not re-port): **0024** (1.0 has `row_dict`), **0025** (1.0 has `_lineage_row`),
+**0034/0037** (1.0 caches config by a path→(mtime,size,ino) stat signature), **0035** (1.0 has
+`_TOOL_DEFS_CACHE_MAX`). With `row_dict` already fast, **0047** (routing-column read) buys little.
+So ~1.24× base is 1.0's intrinsic per-turn floor for our patch set. What remains worth a look is only
+the per-load/rare tail, and the WhatsApp Web/Baileys bridge (not offered under multiplexing).
 
 ## How to bring one back
 
@@ -32,14 +34,14 @@ still shows a gap worth closing.
 | Patch(es) | Area |
 | --- | --- |
 | 0007–0010 | launch-home check, profile `.env`/config reads, managed-terminal/ruamel caches |
-| 0024, 0025 | session/message row→dict, compression-lineage walk (per turn) |
+| 0024, 0025 | row→dict / compression-lineage — **superseded by 1.0** (`row_dict`, `_lineage_row`) |
 | 0029 | hook-output-spill settings (file removed in 1.0 — check redundancy) |
-| 0034, 0037 | config-signature revalidation window (per turn) |
-| 0035 | tool-definitions memo cap |
+| 0034, 0037 | config-signature revalidation window — **superseded by 1.0**'s stat-signature config cache |
+| 0035 | tool-definitions memo cap — **superseded by 1.0** (`_TOOL_DEFS_CACHE_MAX`) |
 | 0036 | left-core migration fingerprint (migration file gone in 1.0 — likely redundant) |
 | 0040 | bundled platform-manifest scan |
 | 0046 | delegation-ledger idle passes (files moved in 1.0) |
-| 0047 | session routing-column reads (per turn) |
+| 0047 | session routing-column reads — low yield now (`row_dict` already fast) |
 | 0049 | in-tree plugin-catalog scan |
 | 0056, 0057 | MCP content-type preflight, lazy MCP register-from-cache (MCP refactored in 1.0) |
 | 0041, 0054, 0055 | WhatsApp **Web (Baileys)** bridge — not offered under multiplexing (WhatsApp **Business/Cloud API** stays, via patch 0061 in `../patches/`) |
