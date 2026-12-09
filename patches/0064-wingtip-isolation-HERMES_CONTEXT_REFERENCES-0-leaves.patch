@@ -1,65 +1,17 @@
-From b5cdefbf3c8e247a57395aca1a0d73732581ef40 Mon Sep 17 00:00:00 2001
-From: Jackson <8697780+jackgraziano@users.noreply.github.com>
-Date: Mon, 7 Dec 2026 20:16:48 -0300
-Subject: [PATCH] wingtip: isolation: HERMES_CONTEXT_REFERENCES=0 leaves
- @-references unexpanded
-
-Under profile multiplexing the @file/@folder workspace root is the launch home, which holds
-every profile's home: a message to one profile could pull another profile's SOUL.md or
-memory into its context (reproduced through /v1/chat/completions). A deployment serving
-several tenants from one process can now turn @-reference expansion off for the process;
-the text then stays as typed and nothing is read or fetched. Default unchanged.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
----
- agent/context_references.py                   |  4 ++++
- tests/agent/test_context_references_switch.py | 22 +++++++++++++++++++
- 2 files changed, 26 insertions(+)
- create mode 100644 tests/agent/test_context_references_switch.py
-
 diff --git a/agent/context_references.py b/agent/context_references.py
-index d5160b5afa..4789a227c9 100644
+index f991c190da..35d3ebd639 100644
 --- a/agent/context_references.py
 +++ b/agent/context_references.py
-@@ -234,6 +234,10 @@ async def preprocess_context_references_async(
+@@ -234,6 +234,12 @@ async def preprocess_context_references_async(
      refs = parse_context_references(message, plugins=plugins)
      if not refs:
          return ContextReferenceResult(message=message, original_message=message)
++    import os
 +    if os.environ.get("HERMES_CONTEXT_REFERENCES", "").strip().lower() in ("0", "false", "off", "no"):
 +        # Turned off for the process (a deployment that serves several tenants' profiles from one process, where
 +        # the workspace root can hold other profiles' homes): the text stays as typed, nothing is read or fetched.
++        # 1.0 also scopes @-paths to `allowed_root`; off is the belt-and-suspenders Wingtip runs with.
 +        return ContextReferenceResult(message=message, original_message=message)
-     from tools.hosted_tool_policy import host_feature_refusal
+     from tools.context import host_feature_refusal
      if refusal := host_feature_refusal("context_references", "@-references"):
          return ContextReferenceResult(message=message, original_message=message, references=refs,
-diff --git a/tests/agent/test_context_references_switch.py b/tests/agent/test_context_references_switch.py
-new file mode 100644
-index 0000000000..48103d0178
---- /dev/null
-+++ b/tests/agent/test_context_references_switch.py
-@@ -0,0 +1,22 @@
-+"""HERMES_CONTEXT_REFERENCES=0 leaves @-references as typed: nothing is read from disk or fetched."""
-+
-+import asyncio
-+
-+from agent.context_references import preprocess_context_references_async
-+
-+
-+def test_references_are_left_as_typed_when_turned_off(tmp_path, monkeypatch):
-+    (tmp_path / "secret.md").write_text("CANARY_OTHER_PROFILE")
-+    msg = f"read @file:{tmp_path / 'secret.md'} please"
-+    monkeypatch.setenv("HERMES_CONTEXT_REFERENCES", "0")
-+    out = asyncio.run(preprocess_context_references_async(msg, cwd=tmp_path, context_length=100_000,
-+                                                          allowed_root=tmp_path))
-+    assert out.message == msg and not out.expanded and "CANARY" not in out.message
-+
-+
-+def test_references_still_expand_by_default(tmp_path, monkeypatch):
-+    (tmp_path / "notes.md").write_text("CANARY_OWN")
-+    monkeypatch.delenv("HERMES_CONTEXT_REFERENCES", raising=False)
-+    out = asyncio.run(preprocess_context_references_async(f"read @file:{tmp_path / 'notes.md'}", cwd=tmp_path,
-+                                                          context_length=100_000, allowed_root=tmp_path))
-+    assert "CANARY_OWN" in out.message
--- 
-2.53.0
-

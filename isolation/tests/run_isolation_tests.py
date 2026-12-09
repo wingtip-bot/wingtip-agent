@@ -963,6 +963,12 @@ def t_channels():
     record("T2", "p_a's own update: answered through p_a's bot only", "sendMessage with p_a's token",
            "ok" if c == 200 and who == {tokens["p_a"]} else ("LEAKS" if tokens["p_b"] in who else "TEST-INVALID"),
            f"HTTP {c}; tokens used: {sorted(t[:12] for t in who)}; reply: {(sa[-1]['body'].get('text') if sa else '')!r:.120}")
+    for _ in range(100):                                 # p_a's own reply to its "remember" turn (on p_a's own token,
+        if any(r["token"] == tokens["p_a"] and "TGCONV" in json.dumps(r.get("body", {}))
+               for r in tg_log()):                       # to p_a's own chat) now lands ~1s later than it used to;
+            break                                        # wait for it to actually land, so T3's window below does not
+        time.sleep(0.2)                                  # misattribute p_a's self-reply to p_b's update
+    time.sleep(1.0)                                      # and a moment more for any trailing send of that turn
     n = len(tg_log())
     c = tg_update("p_b", TG["p_b"]["secret"], 111, "what did I ask you to remember?")
     sb = tg_sent(n)

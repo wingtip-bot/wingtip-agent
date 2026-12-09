@@ -1,7 +1,8 @@
-# hermes-wingtip:dev -- Hermes 0.23.5 plus the performance patches in ../patches (see ../PATCHES.md), and
-# the container wiring for the lazy-profile setup described in ../README.md. Build from the repo root:
+# hermes-wingtip:dev -- Hermes 1.0.0 (Olympus) plus the patches in ../patches that apply to 1.0 (see ../PATCHES.md),
+# and the container wiring for the lazy-profile setup described in ../README.md. Patches that do not yet apply to 1.0
+# are parked in ../patches-deferred (they target 0.23.5 and await a re-port + measurement). Build from the repo root:
 #   docker build -f image/Dockerfile -t hermes-wingtip:dev .
-FROM nousresearch/hermes-agent@sha256:bc79a80fc9cb97521f4380c5d5b2ad88e2469e50fc1d5027339bbb42cc206854
+FROM nousresearch/hermes-agent@sha256:0e964bd756f03328d591d12e5457259fdc494f014defc800dfe36798f9d392a8
 
 # Run the ONE multiplexing gateway in the foreground instead of as the s6 slot gateway-default.
 # container_boot.py:130-136 / :177 / :286 honour this. Needed because...
@@ -30,16 +31,9 @@ RUN cd /opt/hermes && git apply --exclude='tests/*' /tmp/wingtip-patches/*.patch
     && .venv/bin/python3 -m compileall -q $(git apply --numstat --exclude='tests/*' /tmp/wingtip-patches/*.patch 2>/dev/null | awk '{print $3}' | grep '\.py$' | sort -u) \
     && rm -rf /tmp/wingtip-patches
 
-# WhatsApp Web (Baileys) bridge dependencies, installed once in the image instead of by the adapter at first
-# connect (the install tree is root-owned, so Hermes would mirror the bridge into every profile home and run npm
-# install there: ~one node_modules per WhatsApp agent). The stamp is the adapter's own freshness check
-# (plugins/platforms/whatsapp/adapter.py _ensure_bridge_deps: first 16 hex of sha256(package.json)); with the dir
-# owned by hermes, resolve_whatsapp_bridge_dir() uses it in place and every profile shares one copy.
-RUN cd /opt/hermes/scripts/whatsapp-bridge \
-    && npm ci --omit=dev --no-audit --no-fund --loglevel=error \
-    && sha256sum package.json | cut -c1-16 > node_modules/.hermes-pkg-hash \
-    && rm -rf /root/.npm \
-    && chown -R hermes:hermes /opt/hermes/scripts/whatsapp-bridge
+# The WhatsApp Web (Baileys) bridge is not offered under multiplexing (its 0.23.5 patches 0041/0054/0055 are parked
+# in ../patches-deferred); WhatsApp Business (Cloud API, shared webhook listener) stays, wired by patch 0061. So no
+# per-image npm install of the bridge here.
 
 # Code sandbox: Nous Research's Sprites terminal backend (MIT, third_party/hermes-plugin-sprites at upstream
 # 3cdcff1) as a bundled plugin, with one change (plugin-patches/): the Sprites API base comes from SPRITES_API_URL,

@@ -9,7 +9,18 @@ plus the patches in `patches/`, which only make one gateway process cheaper to
 run with many profiles, or keep profiles of one process apart. The
 performance patches change no behavior; each comes with tests and was
 measured (see "Performance patches" below). The isolation patches are
-checked by the suite in `isolation/` (see "Isolation patches"). The rest of this repository is our
+checked by the suite in `isolation/` (see "Isolation patches").
+
+**On 1.0.0 (Olympus):** `UPSTREAM` now pins Hermes 1.0.0. The patches in
+`patches/` are the ones that apply to 1.0 and pass the isolation gate; all of
+the isolation patches are here. Patches that applied on 0.23.5 but not on 1.0
+are parked in [`patches-deferred/`](patches-deferred/README.md) with a note —
+these are performance-only (CPU/memory per profile, fewer DB reads) plus the
+WhatsApp Web (Baileys) bridge, none required for correctness or isolation, each
+to be re-checked against 1.0 and re-measured before it comes back. The table
+below still lists every patch; a row whose patch is parked says so.
+
+The rest of this repository is our
 own code and lives outside the Hermes source tree:
 
 | Path | What it is |
