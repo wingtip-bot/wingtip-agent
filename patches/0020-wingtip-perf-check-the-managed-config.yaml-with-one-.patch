@@ -1,39 +1,5 @@
-From e2beb5e97634118b3d6d29eaf842889a5de9fdff Mon Sep 17 00:00:00 2001
-From: Jackson <8697780+jackgraziano@users.noreply.github.com>
-Date: Sat, 5 Dec 2026 12:45:45 -0300
-Subject: [PATCH 20/57] wingtip: perf: check the managed config.yaml with one
- stat per config cache check
-
-_load_config_cache_sig re-validates the merged config cache on every
-load_config / load_config_readonly / effective-config read: a stat of the
-user config.yaml, then get_managed_dir() (an is_dir of the managed
-directory) and a stat of <managed>/config.yaml. On the 30-profile gateway
-at 20 concurrent turns that is ~100 checks and 116 get_managed_dir calls
-per turn, the is_dir alone 8 ms/turn of the profile's stat time.
-
-The is_dir adds nothing to a cache check: a config.yaml found inside the
-directory proves the directory exists, and a missing directory fails the
-file's stat exactly as a missing file does (signature zeros either way).
-managed_scope.managed_file_signature(name) stats only the file, under the
-directory get_managed_dir would answer (_managed_dir_candidate, now the one
-place that picks the location; get_managed_dir is that plus is_dir and
-keeps every other caller). Two syscalls per cache check instead of three;
-the signature, and so every cache decision, is unchanged.
-
-Test: with no cache reset in between, the merged config follows the
-managed file appearing, changing, its directory removed and recreated,
-and the file removed. The managed-scope, config and env-loader suites
-pass (65 files).
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
----
- hermes_cli/config.py                          |  8 ++---
- hermes_cli/managed_scope.py                   | 36 ++++++++++++++-----
- tests/hermes_cli/test_managed_scope_config.py | 32 +++++++++++++++++
- 3 files changed, 62 insertions(+), 14 deletions(-)
-
 diff --git a/hermes_cli/config.py b/hermes_cli/config.py
-index 073ef500ea..58148f63a3 100644
+index e15371f9a7..9e5fdc4c4e 100644
 --- a/hermes_cli/config.py
 +++ b/hermes_cli/config.py
 @@ -43,7 +43,7 @@ from hermes_constants import (
@@ -44,9 +10,9 @@ index 073ef500ea..58148f63a3 100644
 +from utils import atomic_replace, fast_safe_load, file_signature, mkstemp_beside
  from hermes_cli.config_set_scalars import _SCALAR_WORDS, _coerce_float, _coerce_int, _quoted_bool
  from hermes_cli.config_issues import ConfigIssue, _issue
- from hermes_cli.config_credential_values import (
-@@ -2034,11 +2034,7 @@ def _load_config_cache_sig(config_path: Path) -> tuple[Optional[tuple[Any, ...]]
-         user_sig: Optional[tuple[Any, ...]] = config_cache_version(config_path)
+ from hermes_cli.config_env_refs import _env_ref_lookup, one_override_scope_per_read
+@@ -1983,11 +1983,7 @@ def _load_config_cache_sig(config_path: Path, *, ignore_user: bool = False) -> t
+         user_sig: Optional[tuple[Any, ...]] = None if ignore_user else config_cache_version(config_path)
      except FileNotFoundError:
          user_sig = None
 -    managed_dir = managed_scope.get_managed_dir()
@@ -55,11 +21,11 @@ index 073ef500ea..58148f63a3 100644
 -    except OSError:
 -        managed_sig = (0, 0, 0, 0, "")
 +    managed_sig = managed_scope.managed_file_signature("config.yaml")  # config-reader: ok — managed overlay
+     if ignore_user:
+         return None, (0, 0, 0, 0, "", *managed_sig)
      if user_sig is None and managed_sig == (0, 0, 0, 0, ""):
-         return None, None
-     return user_sig, (*(user_sig or (0, 0, 0, 0, "")), *managed_sig)
 diff --git a/hermes_cli/managed_scope.py b/hermes_cli/managed_scope.py
-index b67d5ec06e..791f710e98 100644
+index b93642a86e..bfbea26b09 100644
 --- a/hermes_cli/managed_scope.py
 +++ b/hermes_cli/managed_scope.py
 @@ -3,8 +3,8 @@
@@ -121,7 +87,7 @@ index b67d5ec06e..791f710e98 100644
 +_NO_MANAGED_FILE = (0, 0, 0, 0, "")
  
  
- def invalidate_managed_cache() -> None:
+ def _raise_if_managed_dir_unreadable() -> None:
 diff --git a/tests/hermes_cli/test_managed_scope_config.py b/tests/hermes_cli/test_managed_scope_config.py
 index 61ad3944de..96ec51b3f5 100644
 --- a/tests/hermes_cli/test_managed_scope_config.py
@@ -162,6 +128,3 @@ index 61ad3944de..96ec51b3f5 100644
 +    assert cfg_get(load_config(), "model", "default") == "managed/three"
 +    (managed / "config.yaml").unlink()
 +    assert cfg_get(load_config(), "model", "default") == "user/model"
--- 
-2.53.0
-

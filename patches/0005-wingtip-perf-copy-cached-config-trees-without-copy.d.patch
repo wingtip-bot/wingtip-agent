@@ -1,0 +1,69 @@
+diff --git a/hermes_cli/config.py b/hermes_cli/config.py
+index e15371f9a7..71631f7ff7 100644
+--- a/hermes_cli/config.py
++++ b/hermes_cli/config.py
+@@ -1618,6 +1618,28 @@ def cfg_get(cfg: Optional[dict[str, Any]], *keys: str, default: Any = None) -> A
+     return node
+ 
+ 
++# Leaf types a parsed config tree shares between copies: immutable, so a copy may alias them.
++_IMMUTABLE_CONFIG_LEAVES = frozenset({str, int, float, bool, type(None), bytes})
++
++
++def _copy_config_tree(value: Any) -> Any:
++    """A caller-owned copy of a cached config tree, for the mutable ``load_config()`` /
++    ``read_raw_config()`` hand-outs. Parsed config is plain dicts, lists and scalars, which this
++    copies several times faster than ``copy.deepcopy`` (it skips the memo and the per-leaf
++    dispatch), a cost every mutable cache hit pays, dozens per gateway turn. Any other type
++    (``FailedConfigRead``, a YAML timestamp, a set) goes through ``copy.deepcopy``. Unlike
++    ``copy.deepcopy`` a YAML alias yields independent copies, so editing one place in the copy never
++    edits another."""
++    kind = type(value)
++    if kind is dict:
++        return {k: v if type(v) in _IMMUTABLE_CONFIG_LEAVES else _copy_config_tree(v) for k, v in value.items()}
++    if kind is list:
++        return [v if type(v) in _IMMUTABLE_CONFIG_LEAVES else _copy_config_tree(v) for v in value]
++    if kind in _IMMUTABLE_CONFIG_LEAVES:
++        return value
++    return copy.deepcopy(value)
++
++
+ def _raw_config_cache_hit(path_key: str, cache_key: tuple[Any, ...]) -> Optional[dict[str, Any]]:
+     """Pure lookup: the cached raw config for ``path_key`` if its signature equals ``cache_key``,
+     else ``None``. Shared by the lock-free fast path and the locked re-check of
+@@ -1662,7 +1684,7 @@ def _read_raw_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
+         cache_key = config_cache_version(config_path)
+         hit = _raw_config_cache_hit(str(config_path), cache_key)
+         if hit is not None:
+-            return copy.deepcopy(hit) if want_deepcopy else hit
++            return _copy_config_tree(hit) if want_deepcopy else hit
+     except Exception:
+         pass
+ 
+@@ -1678,7 +1700,7 @@ def _read_raw_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
+         path_key = str(config_path)
+         hit = _raw_config_cache_hit(path_key, cache_key)
+         if hit is not None:
+-            return copy.deepcopy(hit) if want_deepcopy else hit
++            return _copy_config_tree(hit) if want_deepcopy else hit
+ 
+         try:
+             data = read_config_doc(config_path) or {}
+@@ -2096,7 +2118,7 @@ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
+             _, fast_sig = _load_config_cache_sig(config_path, ignore_user=ignored)
+             hit = _load_config_cache_hit(path_key, fast_sig)
+             if hit is not None:
+-                return copy.deepcopy(hit) if want_deepcopy else hit
++                return _copy_config_tree(hit) if want_deepcopy else hit
+     except Exception:
+         # Any surprise here falls through to the locked path, which is the
+         # original fully-defensive implementation.
+@@ -2111,7 +2133,7 @@ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
+ 
+         hit = _load_config_cache_hit(path_key, cache_sig)
+         if hit is not None:
+-            return copy.deepcopy(hit) if want_deepcopy else hit
++            return _copy_config_tree(hit) if want_deepcopy else hit
+ 
+         config = copy.deepcopy(DEFAULT_CONFIG)
+ 

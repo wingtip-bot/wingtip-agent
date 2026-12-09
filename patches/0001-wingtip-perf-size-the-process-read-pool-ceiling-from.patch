@@ -1,47 +1,9 @@
-From c9a5d52c4edd9b7d91c186293f61e7b7e43e53d2 Mon Sep 17 00:00:00 2001
-From: Jackson <8697780+jackgraziano@users.noreply.github.com>
-Date: Fri, 4 Dec 2026 21:30:38 -0300
-Subject: [PATCH 01/57] wingtip: perf: size the process read-pool ceiling from
- RLIMIT_NOFILE
-
-The process-wide ceiling on pooled read connections was a fixed 24, sized
-for the 256-descriptor soft limit of #98573. A multiplexed gateway with more
-profiles than that (30 in the benchmark) keeps every pool short: nearly each
-read on a profile closes another profile's idle reader to open its own, and
-the fresh connection re-parses the schema before its first statement. In the
-30-profile c20 profile this churn (permit reclaim, close, connect, pragmas,
-schema parse, fd census) was the largest single SQLite cost: ~100 ms CPU per
-turn in _get_read_conn/_close_read_conn alone, plus most of the 82 ms spent
-inside the read statements themselves, and ~1.7 s per idle minute.
-
-The ceiling is now 1/16 of the soft RLIMIT_NOFILE (a WAL reader holds two
-descriptors, so reads take at most 1/8 of the table), never below 24 and
-never above 512, read at each acquire because the gateway raises its soft
-limit after import. At 256 it stays 24, so the #98573 bound is unchanged;
-at the gateway's default floor of 4096 it is 256. The descriptor-headroom
-gate still refuses opens near the limit.
-
-The fd census behind that gate used to list /proc/self/fd (an allocation per
-open descriptor, 6.7 ms per call at c20). Linux 6.2+ reports the count as
-the directory's st_size, so one stat answers it; older kernels report 0 and
-keep the listing.
-
-Tests: the ceiling follows the limit (incl. 256 -> 24), permits follow a
-limit raised after import and refuse an over-release, and 30 warm profiles
-re-read twice open no connection (red on the base: 14 reopened).
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
----
- persistence/sqlite/_state/readpool.py         | 65 ++++++++++++++++--
- .../core/test_holder_read_conn_pool.py        | 68 +++++++++++++++++--
- 2 files changed, 120 insertions(+), 13 deletions(-)
-
 diff --git a/persistence/sqlite/_state/readpool.py b/persistence/sqlite/_state/readpool.py
-index 1942ff04c2..9a0fdbc038 100644
+index 807ddb4858..3a389fdb13 100644
 --- a/persistence/sqlite/_state/readpool.py
 +++ b/persistence/sqlite/_state/readpool.py
-@@ -35,13 +35,22 @@ logger = logging.getLogger("hermes_state")
- _READ_POOL_MAX = 8
+@@ -41,13 +41,22 @@ _READ_POOL_MAX = 8
+ _READ_POOL_WAIT_S = 0.5
  
  # Ceiling ALIVE in this PROCESS across every state.db (a multiplexed gateway
 -# opens one per profile); three profiles' worth, then readers degrade likewise.
@@ -65,15 +27,15 @@ index 1942ff04c2..9a0fdbc038 100644
  
  # Warn past this many store holders on one file in one process (diagnostic:
  # writer connections cannot be rationed the way read connections can).
-@@ -59,7 +68,6 @@ _FD_HEADROOM_RESERVE = 64
+@@ -65,7 +74,6 @@ _FD_HEADROOM_RESERVE = 64
  # syscall per query (staleness lets through at most the ceiling's worth of opens).
  _FD_USAGE_CACHE_SECONDS = 0.25
  
 -_process_read_permits = threading.BoundedSemaphore(_READ_POOL_PROCESS_MAX)
  
- # Read opens refused for low descriptor headroom — the only visible signal the
- # guard fires. Guarded by _read_budgets_lock.
-@@ -83,7 +91,16 @@ def _proc_fd_targets(pid: int) -> Iterator[tuple[str, str]]:
+ # Process-wide generation counter + Condition for overflow readers: incremented whenever ANY
+ # holder on ANY path returns a pooled read connection, releases a permit, or closes. Coupling
+@@ -123,7 +131,16 @@ def _proc_fd_targets(pid: int) -> Iterator[tuple[str, str]]:
  
  def _open_fd_count() -> Optional[int]:
      """Open descriptors in THIS process; None when unmeasurable (Windows: no fd
@@ -91,7 +53,7 @@ index 1942ff04c2..9a0fdbc038 100644
      for fd_dir in ("/proc/self/fd", "/dev/fd"):
          try:
              return len(os.listdir(fd_dir))
-@@ -129,6 +146,42 @@ def _fd_headroom_ok() -> bool:
+@@ -176,6 +193,42 @@ def _fd_headroom_ok() -> bool:
      return cached >= 0 and (soft - cached) > _FD_HEADROOM_RESERVE
  
  
@@ -134,7 +96,7 @@ index 1942ff04c2..9a0fdbc038 100644
  def _reclaim_idle_read_conn_anywhere() -> bool:
      """Close one idle read connection on ANY path: the process ceiling is shared
      across files, so a quiet profile must not hold descriptors a busy one needs."""
-@@ -217,8 +270,8 @@ class _PathReadBudget:
+@@ -279,8 +332,8 @@ class _PathReadBudget:
  
      def _acquire_process_permit(self) -> bool:
          # Another thread may take a freed permit first: legitimate loss, no looping.
@@ -146,7 +108,7 @@ index 1942ff04c2..9a0fdbc038 100644
  
      def _acquire_path_permit(self, requester: "StoreHolder") -> bool:
 diff --git a/tests/persistence_sqlite/core/test_holder_read_conn_pool.py b/tests/persistence_sqlite/core/test_holder_read_conn_pool.py
-index 9a8fe54bb8..877d79a75b 100644
+index 676e1b5b92..57cd04c2d7 100644
 --- a/tests/persistence_sqlite/core/test_holder_read_conn_pool.py
 +++ b/tests/persistence_sqlite/core/test_holder_read_conn_pool.py
 @@ -478,10 +478,12 @@ def test_idle_permits_are_reclaimed_from_a_peer_instance(db):
@@ -246,6 +208,3 @@ index 9a8fe54bb8..877d79a75b 100644
  @pytest.mark.requires_wal
  def test_no_read_connection_is_opened_without_descriptor_headroom(db, monkeypatch):
      """Low on fds, the read path yields to the rest of the process.
--- 
-2.53.0
-

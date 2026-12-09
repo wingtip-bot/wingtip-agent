@@ -1,0 +1,33 @@
+diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
+index b4f8e64395..42ebe89557 100644
+--- a/gateway/run_turn_runner.py
++++ b/gateway/run_turn_runner.py
+@@ -311,7 +311,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
+                 if (store := authority_persistence(authority)) is None:
+                     raise StoreUnavailable(f"no storage handle for {authority.profile_id}")
+                 # A live session without its row fails the turn with the error reading the absent row raises.
+-                if (row := store.sessions.get(owner_id)) is None:
++                # The counters only: the full row (``sessions.get``) JOINs the stored prompt and tool list.
++                if (row := store.sessions.runtime_counters(owner_id)) is None:
+                     raise TypeError("'NoneType' object is not subscriptable")
+                 generation = row.runtime_generation
+                 self._approval_owner = (authority, owner_id, generation)
+diff --git a/tests/gateway/test_turn_runner_owner_row.py b/tests/gateway/test_turn_runner_owner_row.py
+index 240d024ea9..85e2481247 100644
+--- a/tests/gateway/test_turn_runner_owner_row.py
++++ b/tests/gateway/test_turn_runner_owner_row.py
+@@ -1,4 +1,4 @@
+-"""The turn runner reads the owner's execution generation from its ``sessions`` row; a live authority session with
++"""The turn runner reads the owner's execution generation from its ``sessions`` row's runtime counters; a live authority session with
+ no row fails the turn with the ``TypeError`` reading a missing row raises."""
+ from types import SimpleNamespace
+ 
+@@ -9,7 +9,7 @@ from gateway.run_turn_runner import TurnRunner
+ 
+ 
+ def _runner(row):
+-    store = SimpleNamespace(sessions=SimpleNamespace(get=lambda sid: row))
++    store = SimpleNamespace(sessions=SimpleNamespace(runtime_counters=lambda sid: row))
+     authority = SimpleNamespace(sessions={"owner": object()}, persistence=store, runner=None, profile_id="p",
+                                 logical_owner=lambda sid: sid)
+     ctx = SimpleNamespace(source=SimpleNamespace(platform=Platform.LOCAL, chat_id="owner"), session_id="owner")
