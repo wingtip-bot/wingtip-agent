@@ -93,6 +93,7 @@ findings: [`isolation/README.md`](isolation/README.md).
 | `docs/` | Studies (in Portuguese), e.g. [`docs/loop-ideal.md`](docs/loop-ideal.md): what an ideal main loop for many profiles would look like |
 | `UPSTREAM` | The exact Hermes Agent version and image this is built on |
 | `third_party/hermes-agent/LICENSE` | License of Hermes Agent |
+| `third_party/hermes-plugin-sprites/`, `third_party/hermes-plugin-google/` | Nous Research plugins bundled in the image (see [`PATCHES.md`](PATCHES.md)) |
 
 ## License and credits
 

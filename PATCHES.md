@@ -46,10 +46,11 @@ file kept here is its license, in `third_party/hermes-agent/LICENSE`.
 5. Patches meant for upstream carry no Wingtip header comment, so they can be
    sent as they are; this table is the record of what they touch.
 
-## Bundled plugin
+## Bundled plugins
 
 | Path | What | Why |
 | --- | --- | --- |
+| `third_party/hermes-plugin-google/` (NousResearch/hermes-official-plugins 436d7be, MIT; tests left out) | The official `google` model-provider plugin (providers `gemini` and `google-ai-ultra`), installed as a bundled model provider, unchanged | Hermes 1.0 moved Gemini out of core; stock Hermes downloads this plugin into every new home, which engines don't do (`security.allow_lazy_installs: false`, `HERMES_DISABLE_LAZY_INSTALLS=1`, no egress). Baked in, Gemini keys (BYOK through Wingtip's proxy) keep working. Bump with the 1.0 catalog's pin (`plugin-catalog/google.yaml`). |
 | `third_party/hermes-plugin-sprites/` (upstream 3cdcff1, MIT) + `plugin-patches/sprites-0001-api-url-from-env.patch` | Nous Research's Sprites terminal backend, installed as the bundled plugin `sprites`, with its SDK pinned by hash | Terminal, files and code execution run in one Fly Sprite per agent, never in the engine. The patch reads the Sprites API base from `SPRITES_API_URL` (the SDK supports it; the plugin didn't pass it), so the engine talks to Wingtip's gateway with a stand-in token and never holds the real one. To be offered upstream. |
 
 ## Performance patches

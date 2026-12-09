@@ -19,7 +19,7 @@ Topology (all containers / processes prefixed hw-b-, host ports 9200-9205):
   fake MCP      host 172.17.0.1:9202 (p_a and p_c both configure it as "fakemcp", different tokens)
   slow MCP      host 172.17.0.1:9203 (p_c only, `initialize` hangs 120 s)
 """
-import json, os, re, shutil, subprocess, sys, time, threading, urllib.request, urllib.error
+import json, os, re, shlex, shutil, subprocess, sys, time, threading, urllib.request, urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -1173,6 +1173,48 @@ def t_sandbox():
            f"calls per profile {per}; wrong {len(wrong)}" + (f" e.g. {wrong[0]}" if wrong else ""))
 
 
+def t_nous_lockdown():
+    """N1-N4 (Hermes 1.0): the managed config keeps Nous' hosted features off for every profile. No Nous guest
+    identity is minted, no Nous-hosted connector tool reaches the model, `hermes profile create` downloads no default
+    plugin (checked with HERMES_DISABLE_LAZY_INSTALLS unset, so the config is what stops it), and Gemini comes from the
+    plugin baked into the image, not from a per-home download."""
+    say("\n== Nous hosted features (Hermes 1.0)")
+    py = "cd /opt/hermes && env {unset}HERMES_HOME=/opt/data/profiles/{p} /opt/hermes/.venv/bin/python -c {code}"
+    probe = shlex.quote(
+        "from hermes_cli.anon_auth import guest_allowed; from hermes_cli.config import load_config_readonly as l; "
+        "c = l(); print(guest_allowed(), (c.get('tools') or {}).get('connectors'), (c.get('nous') or {}).get('guest'))")
+    states = {p: in_container(py.format(unset="", p=p, code=probe)).strip().splitlines()[-1:] for p in KEYS}
+    anon = in_container("grep -l anon_ /opt/data/auth.json /opt/data/profiles/*/auth.json 2>/dev/null").split()
+    ok = all(v == ["False {'enabled': False} False"] for v in states.values()) and not anon
+    record("N1", "Nous guest identity per profile (nous.guest)", "off for every profile; no anon_ credential on disk",
+           "isolated" if ok else "LEAKS", f"guest/connectors/nous.guest per profile: {states}; anon_ files: {anon}")
+    offered = {t for e in llm_log() for t in (e.get("tools") or [])
+               if t == "manage_connections" or str(t).startswith(("connector", "nous_"))}
+    record("N2", "Nous-hosted connector tools offered to the model (tools.connectors.enabled)",
+           "none in any model request", "LEAKS" if offered else "isolated",
+           f"{len(llm_log())} model requests; connector tools offered: {sorted(offered) or 'none'}")
+    created = in_container("cd /opt/data && env -u HERMES_DISABLE_LAZY_INSTALLS HERMES_HOME=/opt/data "
+                           "timeout 200 /opt/hermes/.venv/bin/hermes profile create p_n 2>&1 | tail -2; "
+                           "ls -A /opt/data/profiles/p_n/plugins 2>/dev/null; "
+                           "grep -A3 _default_plugins_installed /opt/data/profiles/p_n/config.yaml 2>/dev/null")
+    policy = in_container(py.format(unset="-u HERMES_DISABLE_LAZY_INSTALLS ", p="p_n", code=shlex.quote(
+        "from pathlib import Path; from hermes_cli.default_plugins import fetch_policy; "
+        "print(fetch_policy(Path('/opt/data/profiles/p_n')))"))).strip().splitlines()[-1:]
+    fetched = [x for x in ("google", "hermes-mobile-app-connector", "_default_plugins_installed") if x in created]
+    made = in_container("test -d /opt/data/profiles/p_n && echo yes").strip() == "yes"
+    record("N3", "`hermes profile create` with lazy installs only off in config", "no plugin downloaded into the home",
+           "LEAKS" if fetched or policy != ["denied"] else ("isolated" if made else "TEST-INVALID"),
+           f"profile created: {made}; fetch policy: {policy}; downloaded: {fetched or 'nothing'}")
+    in_container("rm -rf /opt/data/profiles/p_n")
+    gem = in_container(py.format(unset="", p="p_a", code=shlex.quote(
+        "import inspect; from providers import get_provider_profile as g; x = g('gemini'); "
+        "print(bool(x), inspect.getsourcefile(type(x)) if x else '')"))).strip().splitlines()[-1:]
+    homes = in_container("ls -d /opt/data/plugins/*/google /opt/data/profiles/*/plugins/*google* 2>/dev/null").split()
+    baked = bool(gem) and gem[0].startswith("True /opt/hermes/plugins/model-providers/google/")
+    record("N4", "Gemini provider (Hermes 1.0 `google` plugin)", "served from the image, no per-home copy",
+           "isolated" if baked and not homes else "TEST-INVALID", f"{gem}; per-home copies: {homes or 'none'}")
+
+
 def main():
     global READY
     keep = "--keep" in sys.argv
@@ -1194,13 +1236,17 @@ def main():
             t_channels()
             t_whatsapp()
             return None
+        if "--phase=nous" in sys.argv:
+            t_nous_lockdown()
+            return None
         if "--phase=limits" in sys.argv:
             t_concurrency()
             return None
         else:
             t_auth(); t_memory(); t_sessions(); t_skills(); t_mcp(); t_web(); t_prompt_and_keys()
             t_slow_mcp(); t_browser(); t_channels(); t_whatsapp(); t_parallel(); t_attack(); t_concurrency(); t_logs()
-            t_context_refs(); t_cron(); t_host_features(); t_sandbox(); t_files_scan(); t_requests_global()
+            t_context_refs(); t_cron(); t_host_features(); t_sandbox(); t_nous_lockdown(); t_files_scan()
+            t_requests_global()
             gate = summary()
     finally:
         (RES / "engine_container.log").write_text(sh(["docker", "logs", ENGINE]).stdout + sh(["docker", "logs", ENGINE]).stderr)
