@@ -1,0 +1,34 @@
+== 2026-12-10T08:40:28-03:00 image=hermes-wingtip:wake10 N=30 cpus=1.5
+p1 load_s=.547912906 cold_turn=200 0.981646 warm_turn=200 0.791639
+p2 load_s=.544427484 cold_turn=200 0.981513 warm_turn=200 0.784442
+p3 load_s=.592531935 cold_turn=200 1.002922 warm_turn=200 0.764361
+p4 load_s=.519875380 cold_turn=200 0.981275 warm_turn=200 0.784293
+p5 load_s=.520547037 cold_turn=200 0.971859 warm_turn=200 0.781252
+p6 load_s=.554933782 cold_turn=200 0.994702 warm_turn=200 0.714681
+p7 load_s=.549414894 cold_turn=200 0.913690 warm_turn=200 0.790989
+p8 load_s=.541550522 cold_turn=200 0.988816 warm_turn=200 0.775097
+p9 load_s=.520086526 cold_turn=200 0.971988 warm_turn=200 0.772195
+p10 load_s=.515359769 cold_turn=200 0.979458 warm_turn=200 0.818112
+p11 load_s=.535968523 cold_turn=200 0.984538 warm_turn=200 0.792875
+p12 load_s=.505288252 cold_turn=200 0.978479 warm_turn=200 0.854828
+p13 load_s=1.126856983 cold_turn=200 0.940546 warm_turn=200 0.680060
+p14 load_s=1.069818198 cold_turn=200 1.022169 warm_turn=200 0.738943
+p15 load_s=1.892130310 cold_turn=200 1.017098 warm_turn=200 0.775385
+p16 load_s=.580285124 cold_turn=200 1.451166 warm_turn=200 1.712683
+p17 load_s=.523233635 cold_turn=200 0.966407 warm_turn=200 0.794181
+p18 load_s=.534825094 cold_turn=200 0.978423 warm_turn=200 0.776350
+p19 load_s=.509737896 cold_turn=200 0.977071 warm_turn=200 0.778620
+p20 load_s=.524485260 cold_turn=200 0.975582 warm_turn=200 0.786376
+p21 load_s=.576328870 cold_turn=200 0.953877 warm_turn=200 0.749071
+p22 load_s=.527250562 cold_turn=200 0.971586 warm_turn=200 0.783046
+p23 load_s=.574256725 cold_turn=200 0.963177 warm_turn=200 0.800883
+p24 load_s=.540618780 cold_turn=200 0.977922 warm_turn=200 0.784239
+p25 load_s=.524664148 cold_turn=200 0.975395 warm_turn=200 0.765252
+p26 load_s=.530094837 cold_turn=200 0.955712 warm_turn=200 0.734691
+p27 load_s=.558035736 cold_turn=200 0.995888 warm_turn=200 0.777884
+p28 load_s=.539554187 cold_turn=200 0.984309 warm_turn=200 0.759708
+p29 load_s=.531597827 cold_turn=200 0.933415 warm_turn=200 0.797521
+p30 load_s=.504316858 cold_turn=200 0.967023 warm_turn=200 0.795870
+2026-12-10 11:36:08,268 default-plugins default plugins: the start goes on; hermes-mobile-app-connector, qqbot, weixin install in the background (a running gateway serves each platform as it lands)
+default plugins: hermes-mobile-app-connector, qqbot, weixin go on installing in the background (pid 283, log /opt/data/logs/default-plugins.log); a running gateway serves each platform as it lands
+2026-12-10 11:36:58,821 WARNING gateway.platforms.api_server: [Api_Server] API server is network-accessible (0.0.0.0) AND the terminal backend is 'local' (unsandboxed). Agent work dispatched through this endpoint runs as the host user with full terminal/file access. Strongly consider a sandboxed backend (terminal.backend: docker) and firewalling this port to trusted networks only.

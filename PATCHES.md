@@ -105,6 +105,22 @@ A/B/A/B: 466 to 341 ms CPU per serve (-27%), 574 to 466 ms wall.
 Round 4 (0042-0057), against rounds 1-3 (30 profiles, 1.5 CPU, 1.5 s mock, interleaved): CPU per message -3 to -11%,
 first load of a profile -30%, idle process CPU -11%; Telegram serve 5 to 1 Bot API calls; WhatsApp bridge 72 to 56 MB per number.
 
+## Waking a parked agent
+
+Wingtip unloads an agent from the engine after 15 minutes without messages (production setting
+`WINGTIP_ENGINE_IDLE_TTL_S=900`, and at most 60 agents loaded per engine, least recently used first); its next message
+loads it again with Hermes' `serve-profile`. Measured Dec 10, 2026 with [`bench/wake.sh`](bench/wake.sh) on the
+Hermes 1.0 image built from this repository: 30 agents, 1.5 CPU, mock model, each agent woken once after having state
+from an earlier turn. Raw output: [`bench/results/wake-hermes-1.0-20261210.txt`](bench/results/wake-hermes-1.0-20261210.txt).
+
+| Extra on the first reply (load + first turn - warm turn) | Load alone (`serve-profile`, incl. ~0.2 s of `docker exec`) | First turn - warm turn |
+| --- | --- | --- |
+| median 0.73 s, p90 0.83 s, slowest 2.13 s | median 0.54 s | median 0.20 s |
+
+In production the load runs over an open control-socket bridge, without the `docker exec`. A mock model and a quiet
+machine: a busy engine or a real model can add to this. On Hermes 0.23.5 with the performance patches the same
+measurement gave about 1.5 s (Dec 5, 2026).
+
 ## Isolation patches
 
 Written on branch `wingtip-isolation` (on top of `wingtip-perf`) and checked with `isolation/bin/isolation-gate.sh`,
