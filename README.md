@@ -21,15 +21,18 @@ Wingtip runs agents that way, plus three things from this repository:
   (`wingtip_lazy/`). Memory follows the
   agents in use, not the agents that exist.
 - **Patches.** Upstream multiplexing works, but it was built for a handful of profiles, not thousands. The
-  patches in [`patches/`](patches) make one process cheaper per profile and close three isolation gaps. They are
+  patches in [`patches/`](patches) make one process cheaper per profile and close the isolation gaps we found while testing (0058-0060, 0064, 0066, 0067; 0065 closes host scripts in scheduled tasks before they could become one). They are
   applied on top of the pinned upstream image by [`image/Dockerfile`](image/Dockerfile).
 - **An isolation suite.** [`isolation/`](isolation) starts the engine the way production does and tries to read
   one agent's data from another, including many agents taking turns at once. It is the gate for every new
   engine image.
 
-What one process does not separate: it is one Unix user, one heap and one CPU budget. Wingtip therefore turns
-off every Hermes tool that runs code or touches files (terminal, code execution, file tools, cron, delegation...)
-through Hermes' managed config, which a profile cannot override; provider keys never enter the engine (agents
+What one process does not separate: it is one Unix user, one heap and one CPU budget. Wingtip therefore never lets
+code run in the engine. Hermes' managed config, which a profile cannot override, turns off delegation, computer use
+and the other host tools, and sends terminal, file and code tools to a per-agent sandbox VM (Fly Sprites) instead of
+the engine; Wingtip also leaves those three off in each customer agent's own tool list until the sandbox opens.
+Scheduled tasks are on, but only as prompts: scripts and working directories on the host are refused (patch 0065).
+Provider keys never enter the engine (agents
 call models through a proxy with a per-agent key); and on the production host a firewall lets the engine reach only that proxy
 and the public internet. The browser tool drives a Chromium in a separate container per agent.
 
@@ -78,7 +81,7 @@ dropped capabilities) and five agents with unique canary strings in their memory
   separation and logs one by one;
 - greps every file the engine wrote (`state.db`, logs, memories, `/tmp`) for canaries out of place.
 
-It exits 0 only when nothing leaks and every control test found its own data (latest: 90 tests, 0 leaks, Dec 7, 2026). Details and the history of
+It exits 0 only when nothing leaks and every control test found its own data (latest: 104 tests, 0 leaks, Dec 10, 2026, on the Hermes 1.0 image in production). Details and the history of
 findings: [`isolation/README.md`](isolation/README.md).
 
 ## Layout

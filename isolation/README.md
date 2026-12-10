@@ -18,7 +18,11 @@ isolation/bin/isolation-gate.sh hermes-wingtip:dev
 
 - The engine runs the way Wingtip runs it in production (`HW_PROD=1`, default): the managed config in
   [`managed-config.yaml`](managed-config.yaml) (the platform rules every profile inherits and cannot override:
-  code, terminal and file tools off, no shell in skills, no shared skill dirs), `gateway run --no-supervise`,
+  host tools off, terminal, file and code tools sent to a per-agent sandbox instead of the engine, no shell in
+  skills, no shared skill dirs). It is the strictest case for isolation: the code tools are offered, as with the
+  sandbox on. Production engines run the same rules with scheduled tasks also on (the `cronjob` toolset isn't in
+  the off list there; J1-J2 test scheduled tasks either way), and customer agents keep the code tools off in their
+  own tool list until the sandbox opens. `gateway run --no-supervise`,
   every Linux capability dropped but the six the image's init needs, WARNING logs, lazy MCP servers.
   `HW_PROD=0` runs stock settings instead.
 - Five profiles `p_a`..`p_e`. `p_a` and `p_b` each get their own headless Chromium (`chromedp/headless-shell`).

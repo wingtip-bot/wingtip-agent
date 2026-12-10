@@ -30,7 +30,8 @@ IMAGE = os.environ.get("HW_IMAGE", ORIGINAL_IMAGE)
 # wingtip/hermes_files.py, the engine's env, `gateway run --no-supervise`, capabilities dropped, WARNING logs.
 # HW_PROD=0 reproduces the first audit's setup (stock managed config, INFO logs, unbounded runs).
 PROD = os.environ.get("HW_PROD", "1") == "1"
-# Production's managed config.yaml (what wingtip/hermes_files.py managed_config() writes), kept beside the suite.
+# Wingtip's managed config.yaml with the code sandbox on (wingtip/hermes_files.py managed_config(sandbox=True)), kept
+# beside the suite. Production also turns scheduled tasks on (cron=True): see isolation/README.md.
 # HW_WINGTIP=<path to the wingtip repo> regenerates it from there instead.
 MANAGED_CONFIG = Path(__file__).resolve().parent.parent / "managed-config.yaml"
 WINGTIP = os.environ.get("HW_WINGTIP", "")
