@@ -69,7 +69,7 @@ docker build -f image/Dockerfile -t hermes-wingtip:dev .
 isolation/bin/isolation-gate.sh hermes-wingtip:dev
 ```
 
-About 8 minutes; needs Docker. It starts the engine with production's settings (managed config, environment,
+About 10 minutes; needs Docker. It starts the engine with production's settings (managed config, environment,
 dropped capabilities) and five agents with unique canary strings in their memory, skills, conversations,
 `.env` and browser, then:
 
@@ -79,9 +79,11 @@ dropped capabilities) and five agents with unique canary strings in their memory
   ids, paths and URLs (about 560 calls);
 - checks memory, conversation search, skills, MCP tokens, provider keys, API routing, path tricks, browser
   separation and logs one by one;
+- drives every channel Wingtip offers (Telegram, WhatsApp Business, Discord, Slack, Matrix, Mattermost, Email,
+  IRC, ntfy) against fake platforms and checks each reply leaves with its own agent's credential;
 - greps every file the engine wrote (`state.db`, logs, memories, `/tmp`) for canaries out of place.
 
-It exits 0 only when nothing leaks and every control test found its own data (latest: 104 tests, 0 leaks, Dec 10, 2026, on the Hermes 1.0 image in production). Details and the history of
+It exits 0 only when nothing leaks and every control test found its own data (latest: 132 tests, 0 leaks, Dec 10, 2026, on the Hermes 1.0 image in production, socket channels included). Details and the history of
 findings: [`isolation/README.md`](isolation/README.md).
 
 ## Layout

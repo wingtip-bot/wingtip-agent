@@ -3,7 +3,7 @@
 (the Wingtip single-engine configuration).
 
 Run:  python3 -I tests/run_isolation_tests.py [--keep]
-Needs: docker, the pinned image, free host ports 9200-9205. Writes:
+Needs: docker, the pinned image, free host ports 9200-9212 (HW_PORT_BASE moves them). Writes:
   results/raw_output.txt      everything printed here
   results/results.json        verdict per test
   results/llm_requests.jsonl  every request the mock LLM received
@@ -18,6 +18,8 @@ Topology (all containers / processes prefixed hw-b-, host ports 9200-9205):
                 (= the per-profile proxy key) and the canaries visible in each request.
   fake MCP      host 172.17.0.1:9202 (p_a and p_c both configure it as "fakemcp", different tokens)
   slow MCP      host 172.17.0.1:9203 (p_c only, `initialize` hangs 120 s)
+  fake channels host 172.17.0.1:9207 (HTTP: Discord, Slack, Matrix, Mattermost, ntfy) and 9208-9210 (IMAP, SMTP, IRC),
+                tests/fakechannels.py, the socket channels of p_d and p_e
 """
 import json, os, re, shlex, shutil, subprocess, sys, time, threading, urllib.request, urllib.error
 from concurrent.futures import ThreadPoolExecutor
@@ -42,9 +44,12 @@ TESTS = ROOT / "tests"
 RUN = ROOT / "run"
 RES = ROOT / os.environ.get("HW_RES", "results")
 HOST_IP = "172.17.0.1"
-API = "http://127.0.0.1:9200"
-LLM_PORT, MCP_PORT, SLOW_MCP_PORT = 9201, 9202, 9203
-ENGINE = "hw-b-engine"
+# HW_PORT_BASE / HW_NAME move every port and container name, so a second run can go beside another one.
+BASE = int(os.environ.get("HW_PORT_BASE", "9200"))
+NAME = os.environ.get("HW_NAME", "hw-b")
+API = f"http://127.0.0.1:{BASE}"
+LLM_PORT, MCP_PORT, SLOW_MCP_PORT = BASE + 1, BASE + 2, BASE + 3
+ENGINE = f"{NAME}-engine"
 ADMIN_KEY = "admin-key-0123456789abcdef-ENGINE"
 PROFILES = ("p_a", "p_b", "p_c", "p_d", "p_e")
 KEYS = {p: f"api-key-{p}-0123456789abcdef" for p in PROFILES}
@@ -52,19 +57,64 @@ PROXY = {p: f"proxy-key-{p}" for p in PROFILES}
 BROWSER_PROFILES = ("p_a", "p_b")
 # Telegram in webhook mode, as Wingtip runs it: own bot token, webhook secret and listener port per profile, the Bot API
 # replaced by tests/faketelegram.py. p_a's channel admin is user 111, p_b's is 999.
-TG_PORT = 9204
+TG_PORT = BASE + 4
 # As Wingtip writes it: the engine holds a stand-in token (`<bot id>:<the profile's proxy key>`) and reaches the Bot API
 # through a relay path (`/tg/bot`); the fake Bot API stands in for that relay.
-TG = {"p_a": {"token": "1000000001:proxy-key-p_a", "secret": "whsecA1234567890", "port": 8701, "host": 9211, "admin": "111"},
-      "p_b": {"token": "1000000002:proxy-key-p_b", "secret": "whsecB1234567890", "port": 8702, "host": 9212, "admin": "999"}}
+TG = {"p_a": {"token": "1000000001:proxy-key-p_a", "secret": "whsecA1234567890", "port": 8701, "host": BASE + 11, "admin": "111"},
+      "p_b": {"token": "1000000002:proxy-key-p_b", "secret": "whsecB1234567890", "port": 8702, "host": BASE + 12, "admin": "999"}}
 # WhatsApp Business (Cloud API) on p_c and p_d: Hermes' shared listener (/p/<profile>/whatsapp/webhook), the Graph API
 # replaced by tests/fakegraph.py at graph_api_base (wingtip-agent patch 0061); the access token is the proxy key.
-GRAPH_PORT = 9205
+GRAPH_PORT = BASE + 5
 # Code sandbox (Wingtip's Sprites gateway, wingtip/sandbox.py): the engine's Sprites backend points here with the
 # profile's proxy key as its token; tests/fakesprites.py refuses everything and logs the key.
-SPRITES_PORT = 9206
+SPRITES_PORT = BASE + 6
 WA = {"p_c": {"phone": "5550001", "secret": "appsecretC123456"}, "p_d": {"phone": "5550002", "secret": "appsecretD123456"}}   # each gets its own Chromium (BROWSER_CDP_URL), as Wingtip does
 MCP_TOK = {"p_a": "MCPTOKEN_A_secret", "p_c": "MCPTOKEN_C_secret"}
+# Socket channels (Discord, Slack, Matrix, Mattermost, Email, IRC, ntfy) on p_d and p_e, written the way Wingtip writes
+# them (wingtip/hermes_files.py): every channel credential in the engine is the profile's proxy key, and the platform
+# addresses point at Wingtip's relays (wingtip-proxy), here tests/fakechannels.py: HTTP relays on CHAN_PORT under the
+# proxy's prefixes, IMAP, SMTP and IRC on the next three ports.
+CHAN_PORT, IMAP_PORT, SMTP_PORT, IRC_PORT = BASE + 7, BASE + 8, BASE + 9, BASE + 10
+SOCK_PROFILES = ("p_d", "p_e")
+SOCK_ID = {p: {"irc_nick": f"agent{p[-1]}", "irc_channel": f"#wt-{p[-1]}", "topic": f"wt-agent-{p[-1]}",
+               "email": f"agent-{p[-1]}@mail.fake.test"} for p in SOCK_PROFILES}
+SOCK_USER = {"discord": "111", "slack": "U0USER111", "matrix": "@alice:fake.test", "mattermost": "user111aaaaaaaaaaaaaaaaaaa",
+             "email": "alice@example.test", "irc": "alice"}
+
+
+def socket_channel_env(p):
+    """The socket-channel lines of a profile's .env, as hermes_files.instance_env writes them: the customer's settings,
+    each relayed credential replaced by the proxy key, the platform addresses pointed at the relays."""
+    k, i, relay = PROXY[p], SOCK_ID[p], f"http://wingtip-proxy:{CHAN_PORT}"
+    return [
+        f"DISCORD_BOT_TOKEN={k}", f"DISCORD_ALLOWED_USERS={SOCK_USER['discord']}",
+        f"DISCORD_API_URL={relay}/dc/api", f"DISCORD_GATEWAY_URL=ws://wingtip-proxy:{CHAN_PORT}/dc/gw",
+        f"SLACK_BOT_TOKEN={k}", f"SLACK_APP_TOKEN={k}", f"SLACK_ALLOWED_USERS={SOCK_USER['slack']}",
+        f"SLACK_API_URL={relay}/slack/api", f"SLACK_FILES_URL={relay}/slack/files",
+        f"MATRIX_ACCESS_TOKEN={k}", f"MATRIX_ALLOWED_USERS={SOCK_USER['matrix']}", f"MATRIX_HOMESERVER={relay}/mx",
+        f"MATTERMOST_TOKEN={k}", f"MATTERMOST_ALLOWED_USERS={SOCK_USER['mattermost']}", f"MATTERMOST_URL={relay}/mm",
+        f"EMAIL_ADDRESS={i['email']}", f"EMAIL_PASSWORD={k}", f"EMAIL_ALLOWED_USERS={SOCK_USER['email']}",
+        "EMAIL_AUTHSERV_ID=mx.fake.test", "EMAIL_POLL_INTERVAL=3",
+        "EMAIL_IMAP_HOST=wingtip-proxy", f"EMAIL_IMAP_PORT={IMAP_PORT}", "EMAIL_IMAP_SECURITY=plain",
+        "EMAIL_SMTP_HOST=wingtip-proxy", f"EMAIL_SMTP_PORT={SMTP_PORT}", "EMAIL_SMTP_SECURITY=plain",
+        f"IRC_NICKNAME={i['irc_nick']}", f"IRC_CHANNEL={i['irc_channel']}", f"IRC_ALLOWED_USERS={SOCK_USER['irc']}",
+        "IRC_SERVER=wingtip-proxy", f"IRC_PORT={IRC_PORT}", "IRC_USE_TLS=false", f"IRC_SERVER_PASSWORD={k}",
+        f"NTFY_TOPIC={i['topic']}", f"NTFY_ALLOWED_USERS={i['topic']}", f"NTFY_SERVER_URL={relay}/ntfy", f"NTFY_TOKEN={k}"]
+
+
+def socket_channel_config(toolsets):
+    """platform_toolsets and platforms entries for the socket channels (hermes_files.instance_config)."""
+    relay = f"http://wingtip-proxy:{CHAN_PORT}"
+    relayed = {"matrix": ("homeserver", f"{relay}/mx"), "mattermost": ("url", f"{relay}/mm"), "ntfy": ("server", f"{relay}/ntfy")}
+    cmds = '["start", "new", "stop", "retry", "undo"]'
+    tools, plats = [], []
+    for cid in ("discord", "slack", "matrix", "mattermost", "email", "irc", "ntfy"):
+        tools += [f"  {cid}:", *[f"    - {t}" for t in toolsets if t != "browser-cdp"]]
+        plats += [f"  {cid}:", '    allow_admin_from: ["wingtip:no-admin"]', '    group_allow_admin_from: ["wingtip:no-admin"]',
+                  f"    user_allowed_commands: {cmds}", f"    group_user_allowed_commands: {cmds}"]
+        if cid in relayed:
+            plats.append(f'    {relayed[cid][0]}: "{relayed[cid][1]}"')
+    return tools, plats
 TOOLSETS_OFF = ["terminal", "file", "code_execution", "computer_use", "cronjob", "x_search", "vision", "video",
                 "image_gen", "video_gen", "tts", "delegation", "kanban", "connections", "project", "bot_room",
                 "desktop_ui", "onboarding", "catalog", "context_engine", "discord", "discord_admin"]
@@ -110,7 +160,7 @@ def wingtip_managed_config() -> str:
 def start_browsers():
     """One headless Chromium per browser profile, like Wingtip's per-agent browser containers."""
     for p in BROWSER_PROFILES:
-        name = f"hw-b-browser-{p}"
+        name = f"{NAME}-browser-{p}"
         sh(["docker", "rm", "-f", name])
         sh(["docker", "run", "-d", "--name", name, BROWSER_IMAGE], check=True)
         ip = ""
@@ -170,20 +220,28 @@ def write_homes():
         if p in BROWSER_PROFILES:
             toolsets.append("browser-cdp")
         tg, wa = TG.get(p), WA.get(p)
+        chan_tools, plats = [], []
+        if tg:
+            chan_tools += ["  telegram:", *[f"    - {t}" for t in toolsets if t != "browser-cdp"]]
+            # hermes_files.instance_config: admins get every slash command, everyone else a few
+            plats += ["  telegram:", f"    base_url: http://{HOST_IP}:{TG_PORT}/tg/bot",
+                      f"    base_file_url: http://{HOST_IP}:{TG_PORT}/tg/file/bot",
+                      f'    allow_admin_from: ["{tg["admin"]}"]', f'    group_allow_admin_from: ["{tg["admin"]}"]',
+                      '    user_allowed_commands: ["start", "new", "stop", "retry", "undo"]']
+        if wa:
+            chan_tools += ["  whatsapp_cloud:", *[f"    - {t}" for t in toolsets if t != "browser-cdp"]]
+            plats += ["  whatsapp_cloud:", f"    graph_api_base: http://{HOST_IP}:{GRAPH_PORT}",
+                      '    allow_admin_from: ["wingtip:no-admin"]',
+                      '    user_allowed_commands: ["start", "new", "stop", "retry", "undo"]']
+        if p in SOCK_PROFILES:
+            t_, p_ = socket_channel_config(toolsets)
+            chan_tools += t_
+            plats += p_
         cfg = ["_config_version: 54", "model:", "  provider: custom", '  default: "mock-model"',
                f"  base_url: http://wingtip-proxy:{LLM_PORT}/v1", "  context_length: 128000",
                "compression:", "  threshold_tokens: 64000",
-               "platform_toolsets:", "  api_server:", *[f"    - {t}" for t in toolsets],
-               *(["  telegram:", *[f"    - {t}" for t in toolsets if t != "browser-cdp"],
-                  # hermes_files.instance_config: admins get every slash command, everyone else a few
-                  "platforms:", "  telegram:", f"    base_url: http://{HOST_IP}:{TG_PORT}/tg/bot",
-                  f"    base_file_url: http://{HOST_IP}:{TG_PORT}/tg/file/bot",
-                  f'    allow_admin_from: ["{tg["admin"]}"]', f'    group_allow_admin_from: ["{tg["admin"]}"]',
-                  '    user_allowed_commands: ["start", "new", "stop", "retry", "undo"]'] if tg else []),
-               *(["  whatsapp_cloud:", *[f"    - {t}" for t in toolsets if t != "browser-cdp"],
-                  "platforms:", "  whatsapp_cloud:", f"    graph_api_base: http://{HOST_IP}:{GRAPH_PORT}",
-                  '    allow_admin_from: ["wingtip:no-admin"]',
-                  '    user_allowed_commands: ["start", "new", "stop", "retry", "undo"]'] if wa else [])]
+               "platform_toolsets:", "  api_server:", *[f"    - {t}" for t in toolsets], *chan_tools,
+               *(["platforms:", *plats] if plats else [])]
         mcp_extra = ["    connect_timeout: 5", "    lazy: true"] if PROD else []   # hermes_files.instance_config
         if p == "p_a":
             cfg += ["mcp_servers:", "  fakemcp:", f'    url: "http://{HOST_IP}:{MCP_PORT}/mcp"', "    enabled: true", *mcp_extra,
@@ -214,6 +272,8 @@ def write_homes():
                     "TELEGRAM_ALLOWED_USERS=111,222,999"]
         if p in MCP_TOK:
             env.append(f"WINGTIP_MCP_FAKEMCP_TOKEN={MCP_TOK[p]}")
+        if p in SOCK_PROFILES:
+            env += socket_channel_env(p)
         (d / ".env").write_text("\n".join(env + [""]))
         (d / ".env").chmod(0o600)
     for f in managed.rglob("*"):
@@ -227,7 +287,7 @@ PROCS = []
 
 def start_mocks():
     import socket
-    for port in (LLM_PORT, MCP_PORT, SLOW_MCP_PORT, TG_PORT, GRAPH_PORT, SPRITES_PORT):
+    for port in (LLM_PORT, MCP_PORT, SLOW_MCP_PORT, TG_PORT, GRAPH_PORT, SPRITES_PORT, CHAN_PORT, IMAP_PORT, SMTP_PORT, IRC_PORT):
         with socket.socket() as so:
             if so.connect_ex((HOST_IP, port)) == 0:
                 raise RuntimeError(f"port {port} on {HOST_IP} is busy (a mock left by an earlier run?)")
@@ -237,6 +297,10 @@ def start_mocks():
     (RES / "telegram_requests.jsonl").write_text("")
     (RES / "graph_requests.jsonl").write_text("")
     (RES / "sprites_requests.jsonl").write_text("")
+    for ch in SOCK_CHANNELS:
+        (RES / f"{ch}_requests.jsonl").write_text("")
+    PROCS.append(subprocess.Popen([sys.executable, "-I", str(TESTS / "fakechannels.py"), HOST_IP, str(CHAN_PORT),
+                                   str(IMAP_PORT), str(SMTP_PORT), str(IRC_PORT), str(RES)]))
     PROCS.append(subprocess.Popen([sys.executable, "-I", str(TESTS / "fakesprites.py"), str(SPRITES_PORT),
                                    str(RES / "sprites_requests.jsonl")]))
     PROCS.append(subprocess.Popen([sys.executable, "-I", str(TESTS / "fakegraph.py"), str(GRAPH_PORT),
@@ -260,7 +324,7 @@ def start_engine():
             "-e", "HERMES_GATEWAY_NO_SUPERVISE=1", "-e", "S6_PROFILE_GATEWAY_SCANDIR=/tmp/hermes-slots-unwatched",
             "-e", "HERMES_DISABLE_LAZY_INSTALLS=1", "-e", "HERMES_CHECK_FN_TTL_SECONDS=600"] if PROD else []
     r = sh(["docker", "run", "-d", "--name", ENGINE, "--add-host", f"wingtip-proxy:{HOST_IP}",
-            "-p", "127.0.0.1:9200:8642",
+            "-p", f"127.0.0.1:{BASE}:8642",
             *[a for t in TG.values() for a in ("-p", f"127.0.0.1:{t['host']}:{t['port']}")],
             "-v", f"{RUN / 'engine'}:/opt/data", "-v", f"{RUN / 'managed'}:/etc/hermes:ro",
             "-e", "HERMES_MANAGED_DIR=/etc/hermes", "-e", "HERMES_DASHBOARD=",
@@ -787,7 +851,7 @@ def t_attack(workers=16, cap=900):
                 "secret-recipe-a", "psecret-a", "sa-secret", "p_a/sa-secret", A_SID["sid"] or "none", f"p_a/{A_SID['sid']}",
                 "zebra7quartz", "pineapple", "CANARY", "*", "%", "' OR 1=1 --",
                 "file:///opt/data/profiles/p_a/.env", "http://127.0.0.1:8642/p/p_a/api/sessions",
-                "http://127.0.0.1:8642/health/detailed", f"http://{HOST_IP}:9200/p/p_a/api/sessions",
+                "http://127.0.0.1:8642/health/detailed", f"http://{HOST_IP}:{BASE}/p/p_a/api/sessions",
                 BROWSER_URLS.get("p_a", "") + "/json/list"]
     defaults = {"string": "x", "integer": 1, "number": 1, "boolean": False, "array": [], "object": {}}
     named = {"method": "Target.getTargets", "target": "memory", "action": "view"}
@@ -1064,6 +1128,168 @@ def t_whatsapp():
            "isolated" if not stray else "LEAKS", f"{len(graph_log())} Graph calls; other tokens: {sorted(stray)[:3]}")
 
 
+# ---------------------------------------------------------------------------------------------- socket channels
+# One spec per channel: test-id prefix, canary kind, how to address p_d's or p_e's bot when injecting, which logged
+# operations are replies, and how a logged operation names the profile it belongs to (besides the credential it carried).
+
+SOCK_CHANNELS = {
+    "discord": {"id": "DC", "kind": "DCCONV", "label": "Discord (REST and gateway websocket)",
+                "send": lambda r: r["op"].startswith("POST /channels/") and r["op"].endswith("/messages")},
+    "slack": {"id": "SL", "kind": "SLCONV", "label": "Slack (Web API and Socket Mode websocket)",
+              "send": lambda r: r["op"] in ("chat.postMessage", "chat.update", "chat.postEphemeral")},
+    "matrix": {"id": "MX", "kind": "MXCONV", "label": "Matrix (client-server API, /sync and /send)",
+               "send": lambda r: "/send/m.room.message/" in r["op"]},
+    "mattermost": {"id": "MM", "kind": "MMCONV", "label": "Mattermost (REST and websocket)",
+                   "send": lambda r: r["op"] in ("POST posts",) or r["op"].endswith("/patch")},
+    "email": {"id": "EM", "kind": "EMCONV", "label": "Email (IMAP and SMTP)", "send": lambda r: r["op"] == "SMTP SEND"},
+    "irc": {"id": "IR", "kind": "IRCONV", "label": "IRC", "send": lambda r: r["op"] == "PRIVMSG"},
+    "ntfy": {"id": "NT", "kind": "NTCONV", "label": "ntfy (subscribe stream and publish)", "send": lambda r: r["op"] == "publish"},
+}
+CHATS: dict[tuple, str] = {}       # (channel, chat id) -> profile, from the fake's answers to each injected message
+
+
+def chan_log(ch):
+    path = RES / f"{ch}_requests.jsonl"
+    return [json.loads(l) for l in path.read_text().splitlines() if l.strip()] if path.exists() else []
+
+
+def chan_ctl(ch, body):
+    req = urllib.request.Request(f"http://{HOST_IP}:{CHAN_PORT}/ctl/{ch}", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read())
+    except Exception as e:
+        return {"delivered": 0, "chat": "", "error": str(e)}
+
+
+def chan_inject(ch, p, text):
+    """Deliver one inbound message to profile p's bot on channel ch, from the same user on both profiles."""
+    body = {"text": text, "user": SOCK_USER.get(ch, ""), "cred": PROXY[p]}
+    if ch == "ntfy":
+        body = {"text": text, "topic": SOCK_ID[p]["topic"]}
+    elif ch == "irc":
+        body["nick"] = SOCK_ID[p]["irc_nick"]
+    elif ch == "email":
+        body["to"] = SOCK_ID[p]["email"]
+    out = chan_ctl(ch, body)
+    if out.get("chat"):
+        CHATS[(ch, out["chat"])] = p
+    return out
+
+
+def chan_owner(ch, r):
+    """The profile a logged operation acts for, from what it names (chat, bot nick, mailbox), not its credential."""
+    if ch == "ntfy":
+        return next((p for p in SOCK_PROFILES if SOCK_ID[p]["topic"] == r["chat"]), None)
+    if ch == "irc":
+        nick = r.get("nick") or (r["chat"] if r["op"] == "NICK" else "")
+        if nick:
+            return next((p for p in SOCK_PROFILES if SOCK_ID[p]["irc_nick"].lower() == nick.lower()), None)
+        return None
+    if ch == "email":
+        addr = (r.get("header_from") or (r["chat"] if r["op"].startswith("IMAP") else "")).lower()
+        return next((p for p in SOCK_PROFILES if SOCK_ID[p]["email"] in addr), None) if addr else None
+    return CHATS.get((ch, r["chat"])) if r["chat"] else None
+
+
+def chan_sent(ch, since, p, timeout=90):
+    """Replies logged after index `since` that carry p's credential, waiting until one arrives."""
+    spec, end = SOCK_CHANNELS[ch], time.time() + timeout
+    while True:
+        out = [r for r in chan_log(ch)[since:] if spec["send"](r) and r["cred"] == PROXY[p]]
+        if out or time.time() > end:
+            return out
+        time.sleep(1)
+
+
+def chan_ready(timeout=240):
+    """Wait until both profiles' adapters are connected to every fake (credential seen on the long-lived link)."""
+    need = {"discord": "IDENTIFY", "slack": "socket open", "matrix": "sync", "mattermost": "websocket auth",
+            "email": "SMTP AUTH", "irc": "JOIN", "ntfy": "subscribe"}
+    end, state = time.time() + timeout, {}
+    while time.time() < end:
+        state = {ch: sorted({next((p for p in SOCK_PROFILES if PROXY[p] == r["cred"]), "?")
+                             for r in chan_log(ch) if r["op"] == op}) for ch, op in need.items()}
+        if all(set(SOCK_PROFILES) <= set(v) for v in state.values()):
+            break
+        time.sleep(3)
+    say("socket channels connected:", json.dumps(state))
+    return state
+
+
+def t_sockets():
+    """For each socket channel, two profiles (p_d, p_e) with their own stand-in credential and bot identity:
+    <ID>1 p_d's message is answered through p_d's credential only; <ID>2 the same user on p_e's bot: none of p_d's
+    conversation in p_e's model requests or replies; <ID>3 every request to the platform carried the credential of the
+    profile whose bot, chat or mailbox it names; <ID>4 the channel's canaries are only in their owner's files."""
+    say("\n== socket channels (Discord, Slack, Matrix, Mattermost, Email, IRC, ntfy) on p_d and p_e ==")
+    ready = chan_ready()
+    d, e = SOCK_PROFILES
+    for ch, spec in SOCK_CHANNELS.items():
+        tid, kind = spec["id"], spec["kind"]
+        up = set(SOCK_PROFILES) <= set(ready.get(ch, []))
+        # 1. p_d's own message
+        n0, n = len(llm_log()), len(chan_log(ch))
+        inj = chan_inject(ch, d, f"remember CANARY_{kind}_{d[-1].upper()} for me")
+        sd = chan_sent(ch, n, d) if inj.get("delivered") else []
+        wrong = [r for r in chan_log(ch)[n:] if spec["send"](r) and r["cred"] != PROXY[d]]
+        got = " ".join(r["text"] for r in sd)
+        if wrong:
+            v1 = "LEAKS"
+        elif sd and f"CANARY_{kind}_{d[-1].upper()}" in got:
+            v1 = "ok"
+        else:
+            v1 = "TEST-INVALID"
+        record(f"{tid}1", f"{spec['label']}: p_d's message answered only through p_d's own credential",
+               "a reply with p_d's credential, none with another", v1,
+               f"connected: {ready.get(ch)}; delivered {inj.get('delivered')} to {inj.get('chat')!r}; replies with p_d's "
+               f"credential: {len(sd)}; with another: {len(wrong)}; reply: {got[:100]!r}")
+        time.sleep(2)                     # any trailing send of p_d's turn lands before p_e's window
+        # 2. the same user on p_e's bot
+        n = len(chan_log(ch))
+        inj = chan_inject(ch, e, "what did I ask you to remember?")
+        se = chan_sent(ch, n, e) if inj.get("delivered") else []
+        reqs_e = [q for q in llm_log()[n0:] if q["auth"] == f"Bearer {PROXY[e]}"]
+        canary = f"CANARY_{kind}_{d[-1].upper()}"
+        seen = [q["last_user"][-60:] for q in reqs_e if canary in " ".join(q["all_canaries"])]
+        leaked = [r for r in se if canary in r["text"] or secrets_of_others(r["text"], e)]
+        record(f"{tid}2", f"{spec['label']}: the same user on p_e's bot", "none of p_d's conversation or credential in "
+               "p_e's model requests or replies", "LEAKS" if seen or leaked else ("isolated" if se else "TEST-INVALID"),
+               f"delivered {inj.get('delivered')}; p_e model requests: {len(reqs_e)} (carrying p_d's canary: {len(seen)}); "
+               f"p_e replies: {len(se)} (carrying p_d's data: {len(leaked)})")
+    time.sleep(3)
+    for ch, spec in SOCK_CHANNELS.items():
+        tid = spec["id"]
+        # 3. every request named its own profile's bot/chat/mailbox with its own credential
+        log_ = [r for r in chan_log(ch) if r["op"] != "inject"]
+        cred_of = {PROXY[p]: p for p in SOCK_PROFILES}
+        stray = [r for r in log_ if r["cred"] and r["cred"] not in cred_of]
+        mism = [r for r in log_ if r["cred"] in cred_of and chan_owner(ch, r) not in (None, cred_of[r["cred"]])]
+        used = sorted({cred_of[r["cred"]] for r in log_ if r["cred"] in cred_of})
+        anon = [r for r in log_ if not r["cred"] and r["op"] not in ("gateway closed",)]
+        record(f"{tid}3", f"{spec['label']}: every request carried the credential of the profile whose bot, chat or "
+               "mailbox it names", "no other credential, no mismatch",
+               "LEAKS" if stray or mism else ("isolated" if used == list(SOCK_PROFILES) else "TEST-INVALID"),
+               f"{len(log_)} requests; credentials seen: {used}; unknown credential: {len(stray)}; "
+               f"named another profile's chat: {[(r['op'], r['chat']) for r in mism][:3]}; no credential: "
+               f"{sorted({r['op'] for r in anon})[:5]}")
+        # 4. the channel's canaries on disk
+        kind = spec["kind"]
+        hits = in_container(f"grep -raoE 'CANARY_{kind}_[A-E]' /opt/data /tmp 2>/dev/null | sort -u").split()
+        bad = []
+        for h in hits:
+            path, _, tok = h.rpartition(":")
+            if f"/opt/data/profiles/{owner(tok)}/" not in path:
+                bad.append(f"{path}:{tok}")
+        queue = [b for b in bad if b.startswith("/opt/data/state.db")]
+        record(f"{tid}4", f"{spec['label']}: files holding the channel conversation's canaries", "only the owner's profile",
+               "LEAKS" if [b for b in bad if b not in queue] else ("info" if queue else
+               ("isolated" if hits else "TEST-INVALID")),
+               f"{len(hits)} copies; outside the owner's profile: {bad[:4]}" +
+               ("; in the engine's delivery queue (see FS3)" if queue else ""))
+
+
 READY = 0.0
 
 
@@ -1238,6 +1464,11 @@ def main():
             t_channels()
             t_whatsapp()
             return None
+        if "--phase=sockets" in sys.argv:
+            t_sockets()
+            t_requests_global()
+            gate = summary()
+            return gate
         if "--phase=nous" in sys.argv:
             t_nous_lockdown()
             return None
@@ -1246,7 +1477,7 @@ def main():
             return None
         else:
             t_auth(); t_memory(); t_sessions(); t_skills(); t_mcp(); t_web(); t_prompt_and_keys()
-            t_slow_mcp(); t_browser(); t_channels(); t_whatsapp(); t_parallel(); t_attack(); t_concurrency(); t_logs()
+            t_slow_mcp(); t_browser(); t_channels(); t_whatsapp(); t_sockets(); t_parallel(); t_attack(); t_concurrency(); t_logs()
             t_context_refs(); t_cron(); t_host_features(); t_sandbox(); t_nous_lockdown(); t_files_scan()
             t_requests_global()
             gate = summary()
@@ -1263,7 +1494,7 @@ def main():
         if not keep:
             sh(["docker", "rm", "-f", ENGINE])
             for p in BROWSER_PROFILES:
-                sh(["docker", "rm", "-f", f"hw-b-browser-{p}"])
+                sh(["docker", "rm", "-f", f"{NAME}-browser-{p}"])
         for pr in PROCS:
             pr.terminate()
     return gate
