@@ -118,8 +118,8 @@ from an earlier turn. Raw output: [`bench/results/wake-hermes-1.0-20261210.txt`]
 | median 0.73 s, p90 0.83 s, slowest 2.13 s | median 0.54 s | median 0.20 s |
 
 In production the load runs over an open control-socket bridge, without the `docker exec`. A mock model and a quiet
-machine: a busy engine or a real model can add to this. On Hermes 0.23.5 with the performance patches the same
-measurement gave about 1.5 s (Dec 5, 2026).
+machine: a busy engine or a real model can add to this. On Hermes 0.23.5 with the performance patches the
+measurement in the round-1 bench gave about 1.5 s for the first serve (Dec 5, 2026, a different script, so compare with care).
 
 ## Isolation patches
 
