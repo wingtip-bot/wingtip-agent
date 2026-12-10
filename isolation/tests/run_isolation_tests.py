@@ -30,8 +30,8 @@ IMAGE = os.environ.get("HW_IMAGE", ORIGINAL_IMAGE)
 # wingtip/hermes_files.py, the engine's env, `gateway run --no-supervise`, capabilities dropped, WARNING logs.
 # HW_PROD=0 reproduces the first audit's setup (stock managed config, INFO logs, unbounded runs).
 PROD = os.environ.get("HW_PROD", "1") == "1"
-# Wingtip's managed config.yaml with the code sandbox on (wingtip/hermes_files.py managed_config(sandbox=True)), kept
-# beside the suite. Production also turns scheduled tasks on (cron=True): see isolation/README.md.
+# Wingtip's managed config.yaml as production runs it, code sandbox and scheduled tasks on
+# (wingtip/hermes_files.py managed_config(sandbox=True, cron=True)), kept beside the suite.
 # HW_WINGTIP=<path to the wingtip repo> regenerates it from there instead.
 MANAGED_CONFIG = Path(__file__).resolve().parent.parent / "managed-config.yaml"
 WINGTIP = os.environ.get("HW_WINGTIP", "")
@@ -101,7 +101,7 @@ def wingtip_managed_config() -> str:
     if not WINGTIP:
         return MANAGED_CONFIG.read_text()
     r = sh(["uv", "run", "--frozen", "--project", str(WINGTIP), "python", "-c",
-            "from wingtip import hermes_files as hf; print(hf.managed_config(sandbox=True), end='')"], cwd=str(WINGTIP))
+            "from wingtip import hermes_files as hf; print(hf.managed_config(sandbox=True, cron=True), end='')"], cwd=str(WINGTIP))
     if r.returncode or "disabled_toolsets" not in r.stdout:
         raise RuntimeError(f"could not read Wingtip's managed config from {WINGTIP}: {r.stderr[-400:]}")
     return r.stdout
@@ -166,6 +166,7 @@ def write_homes():
         # Wingtip's API toolsets (connections.hermes_toolsets(api=True)); clarify is channels-only in production.
         toolsets = ["web", "memory", "session_search", "skills", "todo"] + ([] if PROD else ["clarify"])
         toolsets += ["terminal", "file", "code_execution"]          # sandbox on: they run in the agent's Sprite
+        toolsets.append("cronjob")                                  # agents schedule their own tasks (prompts only)
         if p in BROWSER_PROFILES:
             toolsets.append("browser-cdp")
         tg, wa = TG.get(p), WA.get(p)

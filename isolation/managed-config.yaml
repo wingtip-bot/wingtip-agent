@@ -1,9 +1,7 @@
 # Written by Wingtip (wingtip/hermes_files.py). Platform rules shared by every instance.
 agent:
-  max_turns: 30
   disabled_toolsets:
     - computer_use
-    - cronjob
     - x_search
     - vision
     - video
@@ -54,6 +52,7 @@ auxiliary:
 terminal:
   backend: sprites
   container_persistent: true
+  cwd: "~"
 plugins:
   enabled:
     - sprites
