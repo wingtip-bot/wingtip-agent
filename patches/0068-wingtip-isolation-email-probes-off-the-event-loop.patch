@@ -1,0 +1,68 @@
+diff --git a/plugins/platforms/email/adapter.py b/plugins/platforms/email/adapter.py
+index b8f26ae456..cc5aab2704 100644
+--- a/plugins/platforms/email/adapter.py
++++ b/plugins/platforms/email/adapter.py
+@@ -623,7 +623,10 @@ class EmailAdapter(BasePlatformAdapter):
+             message = f"Not configured — missing {', '.join(missing)}. Set it via `hermes gateway setup` (env) or platforms.email in config.yaml."
+             # Non-retryable: a blank-but-present env var used to drive an indefinite retry loop that leaked until OOM.
+             return self._fail("[Email] %s", message, "email_missing_configuration", message, retryable=False)
+-        if not self._probe_imap(is_reconnect) or not self._probe_smtp():
++        # imaplib/smtplib block (30 s timeout each): run them off the event loop, which a multiplexing gateway shares
++        # with every other profile and platform. A dead or mistyped mail server froze the whole process (Wingtip E2E,
++        # Dec 11, 2026).
++        if not await asyncio.to_thread(self._probe_imap, is_reconnect) or not await asyncio.to_thread(self._probe_smtp):
+             return False
+         if self._require_authenticated_sender and not self._authserv_id and self._address not in EmailAdapter._missing_pin_warned:
+             EmailAdapter._missing_pin_warned.add(self._address)
+diff --git a/tests/gateway/test_email.py b/tests/gateway/test_email.py
+index 9b272d4fa3..f580f778da 100644
+--- a/tests/gateway/test_email.py
++++ b/tests/gateway/test_email.py
+@@ -646,6 +646,47 @@ class TestConnectDisconnect(unittest.TestCase):
+                 adapter._poll_task.cancel()
+ 
+ 
++class TestConnectKeepsLoopResponsive(unittest.TestCase):
++    """A mail server that doesn't answer must not freeze the event loop: in a multiplexing gateway that loop serves
++    every other profile and platform (wingtip patch 0068)."""
++
++    def test_slow_imap_probe_does_not_block_other_tasks(self):
++        import asyncio
++        import time
++        from gateway.config import PlatformConfig
++        with patch.dict(os.environ, {
++            "EMAIL_ADDRESS": "hermes@test.com",
++            "EMAIL_PASSWORD": "secret",
++            "EMAIL_IMAP_HOST": "imap.test.com",
++            "EMAIL_SMTP_HOST": "smtp.test.com",
++        }):
++            from plugins.platforms.email.adapter import EmailAdapter
++            adapter = EmailAdapter(PlatformConfig(enabled=True))
++
++        def mute_server(*args, **kwargs):
++            time.sleep(1.0)                      # a host that accepts and never greets, until imaplib's timeout
++            raise TimeoutError("timed out")
++
++        async def main():
++            ticks = 0
++
++            async def other_profile():
++                nonlocal ticks
++                while True:
++                    await asyncio.sleep(0.05)
++                    ticks += 1
++            other = asyncio.create_task(other_profile())
++            await asyncio.sleep(0)
++            with patch("imaplib.IMAP4_SSL", side_effect=mute_server), patch("smtplib.SMTP"):
++                ok = await adapter.connect()
++            other.cancel()
++            return ok, ticks
++
++        ok, ticks = asyncio.run(main())
++        self.assertFalse(ok)
++        self.assertGreaterEqual(ticks, 10)       # the loop kept running while the probe waited
++
++
+ class TestFetchNewMessages(unittest.TestCase):
+     """Test IMAP message fetching logic."""
+ 
