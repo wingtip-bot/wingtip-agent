@@ -1,0 +1,53 @@
+diff --git a/agent/system_prompt.py b/agent/system_prompt.py
+index 4ae2d3a516..3411182651 100644
+--- a/agent/system_prompt.py
++++ b/agent/system_prompt.py
+@@ -39,6 +39,10 @@ _PLUGIN_SECTION_FRAME_RE = re.compile(
+ _GATE_WORDS = {**dict.fromkeys(("true", "always", "yes", "on"), True), **dict.fromkeys(("false", "never", "no", "off"), False)}
+ 
+ 
++# Tools that act in the execution environment build_environment_hints describes (terminal backend, host or sandbox).
++_ENVIRONMENT_TOOLS = frozenset({"terminal", "process", "read_file", "write_file", "patch", "search_files", "execute_code"})
++
++
+ def _model_gate(setting: Any, model: Optional[str], default_models) -> bool:
+     """Resolve a config gate: True/"true"-ish -> on, False/"false"-ish -> off,
+     list -> case-insensitive model-substring match, anything else ("auto") ->
+@@ -801,7 +805,13 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None)
+     # Coding posture: the operating brief stays in the stable prefix. The
+     # environment block contains the current cwd/backend and belongs after
+     # project context, not ahead of a large shared AGENTS.md block.
+-    environment_hints = _pb.build_environment_hints()
++    # The execution-environment block tells the model where its terminal and file tools run. With
++    # HERMES_ENV_HINTS_NEED_TOOLS=1 an agent with none of them gets no block: a hosted agent whose operator left code
++    # execution off read "your terminal, read_file... tools operate inside ..." and looped trying to reach tools it
++    # doesn't have (wingtip patch 0069).
++    environment_hints = ("" if os.environ.get("HERMES_ENV_HINTS_NEED_TOOLS") == "1"
++                         and not _ENVIRONMENT_TOOLS & set(getattr(agent, "valid_tool_names", None) or ())
++                         else _pb.build_environment_hints())
+     coding_prefix_parts, coding_workspace_parts, coding_trailing_parts = _coding_parts(agent)
+     stable_parts.extend(coding_prefix_parts)
+     post_workspace_parts = _post_workspace_parts(agent)
+diff --git a/tests/agent/test_system_prompt.py b/tests/agent/test_system_prompt.py
+index 392ea3b91a..6f16ebbb84 100644
+--- a/tests/agent/test_system_prompt.py
++++ b/tests/agent/test_system_prompt.py
+@@ -1037,3 +1037,18 @@ class TestSessionReadsThroughTheStorageInterface:
+             assert agent._session_db.method_calls == []
+         finally:
+             handle.close()
++
++
++def test_environment_block_needs_an_environment_tool_when_asked(monkeypatch):
++    """wingtip patch 0069: with HERMES_ENV_HINTS_NEED_TOOLS=1 an agent without terminal or file tools gets no
++    execution-environment block (it described tools the agent didn't have); one with them still does."""
++    from agent import prompt_builder as _pb
++    monkeypatch.setenv("TERMINAL_ENV", "local")
++    monkeypatch.setattr(_pb, "build_environment_hints", lambda: "Terminal backend: sprites. Your `terminal` tool...")
++    plain = "\n\n".join(build_system_prompt_parts(_make_agent(valid_tool_names=["web_search"])).values())
++    assert "Terminal backend: sprites" in plain                    # default: unchanged upstream behaviour
++    monkeypatch.setenv("HERMES_ENV_HINTS_NEED_TOOLS", "1")
++    no_tools = "\n\n".join(build_system_prompt_parts(_make_agent(valid_tool_names=["web_search", "memory"])).values())
++    assert "Terminal backend" not in no_tools and _pb.RUNTIME_ENVIRONMENT_HEADING not in no_tools
++    coder = "\n\n".join(build_system_prompt_parts(_make_agent(valid_tool_names=["terminal", "read_file"])).values())
++    assert "Terminal backend: sprites" in coder

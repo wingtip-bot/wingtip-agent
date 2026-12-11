@@ -30,6 +30,10 @@ ENV HERMES_HOST_FEATURES_OFF=subdirectory_hints,checkpoints,tool_host_artifacts,
 ENV HERMES_MEDIA_DELIVERY_OWN_HOME=1
 # A delivered channel reply leaves the launch home's write-ahead log too, not only the database (patch 0067).
 ENV HERMES_LEDGER_TRUNCATE_WAL=1
+# Agents whose operator left terminal/file tools off: no execution-environment block in the prompt (patch 0069), and an
+# oversized tool result is cut with a note instead of saved to a file they can't read (patch 0070).
+ENV HERMES_ENV_HINTS_NEED_TOOLS=1
+ENV HERMES_SPILL_NEEDS_READ_FILE=1
 
 # Our patches, applied in order; the build fails if one does not apply. Test files are not in the image.
 COPY patches/ /tmp/wingtip-patches/
