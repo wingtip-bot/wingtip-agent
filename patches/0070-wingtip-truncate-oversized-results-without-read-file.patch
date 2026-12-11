@@ -1,0 +1,70 @@
+diff --git a/agent/tool_executor.py b/agent/tool_executor.py
+index e94cc397f6..1b6622f44e 100644
+--- a/agent/tool_executor.py
++++ b/agent/tool_executor.py
+@@ -55,6 +55,7 @@ from terminal_backends.lifecycle import get_active_env
+ from tools.context import propagate_context_to_thread
+ from tools.results import (
+     maybe_persist_tool_result,
++    truncate_without_files,
+     enforce_turn_budget,
+     extract_persisted_path,
+ )
+@@ -1146,6 +1147,10 @@ def _commit_tool_result(
+         persisted_result = _persist_multimodal_text_parts(
+             persisted_result, function_name, tool_call_id, get_active_env(effective_task_id), budget,
+         )
++    elif (os.environ.get("HERMES_SPILL_NEEDS_READ_FILE") == "1" and isinstance(persisted_result, str)
++          and "read_file" not in (getattr(agent, "valid_tool_names", None) or ())):
++        # wingtip 0070: no file for an agent that can't open it; a truthful cut instead.
++        persisted_result = truncate_without_files(persisted_result, function_name, budget)
+     else:
+         persisted_result = maybe_persist_tool_result(
+             content=persisted_result, tool_name=function_name, tool_use_id=tool_call_id,
+diff --git a/tests/tools/test_tool_result_storage.py b/tests/tools/test_tool_result_storage.py
+index 3a7daa519c..9e7de5f4be 100644
+--- a/tests/tools/test_tool_result_storage.py
++++ b/tests/tools/test_tool_result_storage.py
+@@ -852,3 +852,17 @@ class TestMcpEnvelopeSpillover:
+         assert "could not be saved" in result
+         assert "chars elided" in result and "error: LAST_LINE" in result
+         assert "spillover" not in result
++
++
++def test_truncate_without_files_cuts_with_a_truthful_note_and_writes_nothing(tmp_path, monkeypatch):
++    """wingtip 0070: an agent without read_file gets an oversized MCP result cut to the threshold, never a file path."""
++    from tools import results
++    monkeypatch.setattr(results, "_write_to_spillover", lambda *a, **k: (_ for _ in ()).throw(AssertionError("wrote")))
++    big = "{\"hotels\": [" + ", ".join(f"{{\"name\": \"Hotel {i}\"}}" for i in range(8000)) + "]}"
++    assert len(big) > 100_000
++    out = results.truncate_without_files(big, "mcp_trivago_search")
++    assert out.startswith("{\"hotels\": [{\"name\": \"Hotel 0\"}")
++    assert "TOOL RESULT TRUNCATED" in out and f"{len(big):,} characters" in out and "never make up" in out
++    assert "read_file" not in out and "/" not in out.split("]")[-1]          # no path, no read_file hint
++    assert len(out) < results.DEFAULT_MCP_RESULT_SIZE_CHARS + 2000
++    assert results.truncate_without_files("small", "mcp_x") == "small"
+diff --git a/tools/results.py b/tools/results.py
+index 2796527c54..beb0e422a7 100644
+--- a/tools/results.py
++++ b/tools/results.py
+@@ -1024,6 +1024,20 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
+     return _inline_truncated(preview, tool_name, content)
+ 
+ 
++def truncate_without_files(content: str, tool_name: str, config: BudgetConfig = DEFAULT_BUDGET) -> str:
++    """For an agent that can't read files back (no ``read_file``): an oversized result is cut to its threshold, head and
++    tail, with a note that says so, instead of being saved to a file the agent can't open. Saved, it left the agent with a
++    1,500-character preview and a path; it retried the same call, then made up what it couldn't read (wingtip 0070)."""
++    threshold = config.resolve_threshold(tool_name)
++    if threshold == float("inf") or len(content) <= threshold:
++        return content
++    cut = truncate_head_tail(content, int(threshold), label="TOOL RESULT")
++    return (cut + f"\n\n[This tool result was {len(content):,} characters and was cut to {int(threshold):,} to fit; the "
++            "part marked above was not kept and can't be read later. Answer from what is shown, say plainly what is "
++            "missing, and never make up names, numbers or links. Calling the same tool again returns the same cut: ask "
++            "for less (fewer results, a smaller area, one page) if the tool allows it.]")
++
++
+ def _inline_truncated(preview: str, tool_name: str, content: str) -> str:
+     logger.info("Inline-truncating large tool result: %s (%d chars, no sandbox write)",
+                 tool_name, len(content))
