@@ -1,0 +1,205 @@
+diff --git a/cron/job_args.py b/cron/job_args.py
+index 07d754c1d0..91a2b1a1cd 100644
+--- a/cron/job_args.py
++++ b/cron/job_args.py
+@@ -269,6 +269,10 @@ def _validate_bot_chat_deliver(deliver: Optional[str]) -> Optional[str]:
+     except Exception:
+         return None  # best-effort; resolution re-checks at fire time
+     for part in str(deliver).split(","):
++        from cron.scheduler_delivery_room import parse_room_deliver_token, room_refusal
++        room = parse_room_deliver_token(part.strip())
++        if room and (refusal := room_refusal(room)) is not None:
++            return refusal
+         profile_arg = parse_bot_chat_deliver_token(part.strip())
+         if not profile_arg:
+             continue  # not a bot-chat token, or bare token (own profile)
+@@ -276,6 +280,9 @@ def _validate_bot_chat_deliver(deliver: Optional[str]) -> Optional[str]:
+             canon = normalize_profile_name(profile_arg)
+         except Exception:
+             return f"invalid bot-chat profile name '{profile_arg}'"
++        from cron.scheduler_delivery import bot_chat_refusal
++        if (refusal := bot_chat_refusal(canon)) is not None:
++            return refusal
+         if not profile_exists(canon):
+             return (
+                 f"bot-chat delivery profile '{profile_arg}' not found on this "
+diff --git a/cron/scheduler_delivery.py b/cron/scheduler_delivery.py
+index f59a3d5e95..ef550a5101 100644
+--- a/cron/scheduler_delivery.py
++++ b/cron/scheduler_delivery.py
+@@ -908,6 +908,25 @@ def parse_bot_chat_deliver_token(part: str) -> Optional[str]:
+     return None
+ 
+ 
++def bot_chat_refusal(profile: str) -> Optional[str]:
++    """Why ``bot-chat:<profile>`` may not be used here, or None. With the ``cross_profile_delivery`` host feature off
++    (one process serving several tenants' profiles: HERMES_HOST_FEATURES_OFF), a job may only address its own
++    profile's Bot Chat: another profile on the same host is another tenant, and a delivery there is a real inbound
++    turn in their agent."""
++    from tools.context import host_feature_enabled
++    if host_feature_enabled("cross_profile_delivery"):
++        return None
++    from hermes_cli.profiles import current_profile_name, normalize_profile_name
++    own = current_profile_name("default")
++    try:
++        if normalize_profile_name(profile) == normalize_profile_name(own or "default"):
++            return None
++    except Exception:
++        pass
++    return (f"bot-chat delivery to another profile ('{profile}') is turned off on this deployment; "
++            "use deliver='bot-chat' for this profile's own Bot Chat.")
++
++
+ def _resolve_bot_chat_target(job: dict, profile_arg: str) -> Optional[dict]:
+     """Resolve a bot-chat token to a delivery target. ``""`` = own profile (no ``-p`` needed);
+     otherwise the profile must exist locally — cross-machine delivery is intentionally unsupported
+@@ -917,6 +936,9 @@ def _resolve_bot_chat_target(job: dict, profile_arg: str) -> Optional[dict]:
+     try:
+         from hermes_cli.profiles import normalize_profile_name, profile_exists
+         canon = normalize_profile_name(profile_arg)
++        if (refusal := bot_chat_refusal(canon)) is not None:
++            logger.warning("Job '%s': %s Skipping target.", job.get("id", "?"), refusal)
++            return None
+         if not profile_exists(canon):
+             logger.warning(
+                 "Job '%s': bot-chat delivery profile '%s' not found on this "
+diff --git a/cron/scheduler_delivery_room.py b/cron/scheduler_delivery_room.py
+index c19ce166a4..c7fad7a5b3 100644
+--- a/cron/scheduler_delivery_room.py
++++ b/cron/scheduler_delivery_room.py
+@@ -42,7 +42,33 @@ def parse_room_deliver_token(part: str) -> Optional[str]:
+     return rest if _ROOM_TOKEN_RE.fullmatch(rest) else ""
+ 
+ 
++def room_refusal(address: str) -> Optional[str]:
++    """Why ``room:<address>`` may not be used here, or None. With the ``cross_profile_delivery`` host feature off, a
++    room must be served by this profile's own store: ``@<other profile>`` and the install's shared room store
++    (Group Chats of the dashboard backend, which every profile on the host can see) are refused."""
++    from tools.context import host_feature_enabled
++    if host_feature_enabled("cross_profile_delivery"):
++        return None
++    match = _ROOM_TOKEN_RE.fullmatch(address or "")
++    if match is None:
++        return None   # malformed: reported as such by the caller
++    from hermes_cli.profiles import current_profile_name, normalize_profile_name
++    own = normalize_profile_name(current_profile_name("default") or "default")
++    profile = match.group("profile")
++    if profile and normalize_profile_name(profile) != own:
++        return (f"room:{address}: delivery into another profile's Group Chat is turned off on this deployment.")
++    return None
++
++
++def _own_store(store: RoomStore) -> bool:
++    from hermes_constants import get_hermes_home
++    return store[1] == "profile" and Path(store[0]).resolve() == get_hermes_home().resolve()
++
++
+ def resolve_room_target(job: dict, address: str) -> Optional[dict]:
++    if address and (refusal := room_refusal(address)) is not None:
++        logger.warning("Job '%s': %s Skipping target.", job.get("id", "?"), refusal)
++        return None
+     if not address:
+         logger.warning("Job '%s': malformed room delivery target (expected room:<room_id>[@<profile>])",
+                        job.get("id", "?"))
+@@ -115,9 +141,14 @@ def deliver_to_room(job: dict, content: str, address: str, *, for_failure: bool
+     if profile and not profile_exists(profile):
+         return f"{target}: no profile named {profile!r} on this machine (Room settings shows the exact target)"
+     try:
++        if (refusal := room_refusal(address)) is not None:
++            return refusal
+         store = _find_room_store(room_id, profile)
+         if store is None:
+             return f"{target}: no live Group Chat with that id on this machine"
++        from tools.context import host_feature_enabled
++        if not host_feature_enabled("cross_profile_delivery") and not _own_store(store):
++            return f"{target}: that Group Chat isn't this profile's own; delivery there is turned off on this deployment"
+         job_id = str(job.get("id") or "job")
+         # The durable execution id makes a re-delivered run idempotent; direct helper calls get a fresh key.
+         run_key = str(job.get("execution_id") or job.setdefault("_room_run_key", uuid.uuid4().hex))
+diff --git a/tests/cron/test_wingtip_own_profile_delivery.py b/tests/cron/test_wingtip_own_profile_delivery.py
+new file mode 100644
+index 0000000000..a3160407e6
+--- /dev/null
++++ b/tests/cron/test_wingtip_own_profile_delivery.py
+@@ -0,0 +1,68 @@
++"""wingtip 0071: with the ``cross_profile_delivery`` host feature off (HERMES_HOST_FEATURES_OFF), a cron job may only
++deliver into its own profile: ``bot-chat:<another profile>`` and ``room:<id>@<another profile>`` are refused when the
++job is created and again when it fires. With the feature on (the default) nothing changes.
++
++Found by Wingtip's real-model isolation run (Dec 11, 2026): asked to message another agent, a tenant's model created
++a job with ``deliver: "bot-chat:p_e"`` in a process that serves several tenants' profiles.
++"""
++
++from unittest import mock
++
++import pytest
++
++from cron.scheduler_delivery import _resolve_bot_chat_target, bot_chat_refusal
++from cron.scheduler_delivery_room import resolve_room_target, room_refusal
++
++
++@pytest.fixture
++def served_as_p_a(monkeypatch):
++    monkeypatch.setenv("HERMES_HOST_FEATURES_OFF", "cross_profile_delivery")
++    with mock.patch("hermes_cli.profiles.current_profile_name", return_value="p_a"), \
++         mock.patch("hermes_cli.profiles.profile_exists", return_value=True):
++        yield
++
++
++def test_another_profiles_bot_chat_is_refused_at_create_and_at_fire(served_as_p_a):
++    from tools.cronjob_tools import _validate_bot_chat_deliver
++    err = _validate_bot_chat_deliver("bot-chat:p_e")
++    assert err and "another profile" in err
++    assert _validate_bot_chat_deliver("telegram:-100,bot-chat:P_E") is not None
++    assert _resolve_bot_chat_target({"id": "j1"}, "p_e") is None
++
++
++def test_own_bot_chat_still_works(served_as_p_a):
++    from tools.cronjob_tools import _validate_bot_chat_deliver
++    assert _validate_bot_chat_deliver("bot-chat") is None
++    assert _validate_bot_chat_deliver("bot-chat:p_a") is None
++    assert bot_chat_refusal("p_a") is None
++    assert _resolve_bot_chat_target({"id": "j1"}, "p_a") == {"platform": "bot-chat", "chat_id": "p_a",
++                                                             "thread_id": None}
++
++
++def test_another_profiles_room_is_refused(served_as_p_a):
++    from tools.cronjob_tools import _validate_bot_chat_deliver
++    assert room_refusal("room-1@p_e")
++    assert _validate_bot_chat_deliver("room:room-1@p_e") is not None
++    assert resolve_room_target({"id": "j1"}, "room-1@p_e") is None
++    assert room_refusal("room-1@p_a") is None and room_refusal("room-1") is None
++
++
++def test_a_shared_room_store_is_not_this_profiles_own(served_as_p_a, tmp_path, monkeypatch):
++    from cron import scheduler_delivery_room as r
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    assert r._own_store((tmp_path, "profile"))
++    assert not r._own_store((tmp_path, "shared"))
++    assert not r._own_store((tmp_path / "profiles" / "p_e", "profile"))
++    monkeypatch.setattr(r, "_find_room_store", lambda room_id, profile: (tmp_path, "shared"))
++    err = r.deliver_to_room({"id": "j1"}, "hello", "room-1")
++    assert err and "isn't this profile's own" in err
++
++
++def test_feature_on_changes_nothing(monkeypatch):
++    monkeypatch.delenv("HERMES_HOST_FEATURES_OFF", raising=False)
++    with mock.patch("hermes_cli.profiles.current_profile_name", return_value="p_a"), \
++         mock.patch("hermes_cli.profiles.profile_exists", return_value=True), \
++         mock.patch("tools.context._hosted", return_value=False):
++        from tools.cronjob_tools import _validate_bot_chat_deliver
++        assert _validate_bot_chat_deliver("bot-chat:p_e") is None
++        assert bot_chat_refusal("p_e") is None and room_refusal("room-1@p_e") is None
+diff --git a/tools/context.py b/tools/context.py
+index 07097bd6c2..117a447a26 100644
+--- a/tools/context.py
++++ b/tools/context.py
+@@ -223,6 +223,8 @@ HOST_FEATURES = frozenset({
+     "media_delivery",             # a reply attachment named by host path
+     "transcription",              # audio read and speech engines run here
+     "delegation",                 # child agents started outside a tool call (/review)
++    "cross_profile_delivery",     # a cron job delivering into ANOTHER profile on this host: its Bot Chat
++                                  # (bot-chat:<name>) or a Group Chat that profile's store serves (room:)
+ })
+ 
+ 

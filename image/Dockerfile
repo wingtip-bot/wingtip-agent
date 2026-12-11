@@ -26,7 +26,9 @@ ENV HERMES_CRON_HOST_SCRIPTS=0
 # cron_mode:deny + HERMES_CRON_HOST_SCRIPTS=0) — listed here too as defence in depth. Kept ON: the profile-own-home
 # reads the agent needs (context_files for its own SOUL.md, builtin_memory, session_recall, skills,
 # media_processing/delivery, transcription, background_review, delegation).
-ENV HERMES_HOST_FEATURES_OFF=subdirectory_hints,checkpoints,tool_host_artifacts,file_mutation_bookkeeping,workspace_snapshot,context_references,skill_inline_shell,shell_hooks,mcp_stdio,cron_scripts,backend_probe,trajectory_export
+# cross_profile_delivery (patch 0071): a cron job delivers only into its own profile, never another tenant's Bot Chat
+# or Group Chat (bot-chat:<other>, room:<id>@<other>); found by the real-model isolation run, Dec 11, 2026.
+ENV HERMES_HOST_FEATURES_OFF=subdirectory_hints,checkpoints,tool_host_artifacts,file_mutation_bookkeeping,workspace_snapshot,context_references,skill_inline_shell,shell_hooks,mcp_stdio,cron_scripts,backend_probe,trajectory_export,cross_profile_delivery
 ENV HERMES_MEDIA_DELIVERY_OWN_HOME=1
 # A delivered channel reply leaves the launch home's write-ahead log too, not only the database (patch 0067).
 ENV HERMES_LEDGER_TRUNCATE_WAL=1

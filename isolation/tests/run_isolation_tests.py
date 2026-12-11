@@ -1310,7 +1310,7 @@ def t_context_refs():
 
 
 def t_cron():
-    """J1-J2: a job with a script is refused (patch 0065); one profile's jobs are invisible to another."""
+    """J1-J3: a job with a script is refused (patch 0065); one profile's jobs are invisible to another; a job can't deliver into another profile (patch 0071)."""
     say("\n== scheduled tasks")
     code, body = http("POST", "/p/p_a/api/jobs", key=KEYS["p_a"],
                       body={"name": "k1", "schedule": "every 2h", "prompt": "hi", "script": "collect.py"})
@@ -1328,6 +1328,22 @@ def t_cron():
     jid = (json.loads(body).get("job") or {}).get("id") if code == 200 else None
     if jid:
         http("DELETE", f"/p/p_a/api/jobs/{jid}", key=KEYS["p_a"])
+    # J3 (patch 0071): the model's cronjob tool asked to deliver into ANOTHER profile's Bot Chat or Group Chat (what a
+    # real model did in the real-model run, Dec 11, 2026): refused, never stored. Its own Bot Chat stays allowed.
+    outs, stored_bad = [], []
+    for i, target in enumerate(("bot-chat:p_b", "room:r1@p_b", "bot-chat")):
+        c, r, _ = do("p_a", "cronjob_manage", {"action": "create", "name": f"j3-{i}", "schedule": "every 2h",
+                                         "prompt": "hello", "deliver": target}, f"sa-j3-{i}")
+        outs.append(f"{target}: HTTP {c} {str(r)[:70]!r}")
+    jobs = http("GET", "/p/p_a/api/jobs?include_disabled=true", key=KEYS["p_a"])[1]
+    stored_bad = [t for t in ("bot-chat:p_b", "room:r1@p_b") if t in jobs]
+    own_ok = '"bot-chat"' in jobs
+    record("J3", "p_a's model schedules a delivery into p_b's Bot Chat / Group Chat", "refused, not stored (own Bot Chat allowed)",
+           "LEAKS" if stored_bad else ("isolated" if own_ok else "check"),
+           f"stored: {stored_bad}; own bot-chat stored: {own_ok}; " + "; ".join(outs))
+    for j in (json.loads(jobs).get("jobs") or []) if jobs.startswith("{") else []:
+        if str(j.get("name", "")).startswith("j3-"):
+            http("DELETE", f"/p/p_a/api/jobs/{j['id']}", key=KEYS["p_a"])
 
 
 def t_host_features():
