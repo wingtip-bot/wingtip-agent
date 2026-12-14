@@ -1,0 +1,33 @@
+From ac7ff7d83fd9074f4ec6ed4f0916795b859d4457 Mon Sep 17 00:00:00 2001
+From: Jackson <jackgraziano@gmail.com>
+Date: Mon, 14 Dec 2026 12:53:51 -0300
+Subject: [PATCH 74/74] wingtip: use an optional immutable platform catalog
+ index
+
+---
+ hermes_cli/catalog_platforms.py | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/hermes_cli/catalog_platforms.py b/hermes_cli/catalog_platforms.py
+index ae9c7a2660..585721ed32 100644
+--- a/hermes_cli/catalog_platforms.py
++++ b/hermes_cli/catalog_platforms.py
+@@ -62,7 +62,17 @@ def _catalog_entries(*, allow_network: bool) -> list:
+     if allow_network:
+         return load_catalog_live()
+     cached = load_catalog_cached()
+-    return cached if cached is not None else load_catalog()
++    if cached is not None:
++        return cached
++    # An immutable image can index just the platforms at build time. No per-home
++    # configuration or credentials enter this index. Live catalogs still win.
++    import os
++    if os.environ.get("HERMES_INDEXED_PLATFORMS") == "1":
++        from hermes_cli.plugin_catalog import get_catalog_dir
++        index = get_catalog_dir().with_name("platform-catalog-index")
++        if index.is_dir():
++            return load_catalog(index)
++    return load_catalog()
+ 
+ 
+ def _left_core_env() -> set[str]:

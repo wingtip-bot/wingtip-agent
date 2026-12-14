@@ -37,11 +37,18 @@ ENV HERMES_LEDGER_TRUNCATE_WAL=1
 ENV HERMES_ENV_HINTS_NEED_TOOLS=1
 ENV HERMES_SPILL_NEEDS_READ_FILE=1
 
+# The gateway serves the agent API. Keep the dashboard available on demand.
+ENV HERMES_LAZY_DASHBOARD=1
+ENV HERMES_INDEXED_PLATFORMS=1
+COPY image/index_platforms.py /tmp/index_platforms.py
+
 # Our patches, applied in order; the build fails if one does not apply. Test files are not in the image.
 COPY patches/ /tmp/wingtip-patches/
 RUN cd /opt/hermes && git apply --exclude='tests/*' /tmp/wingtip-patches/*.patch \
     && .venv/bin/python3 -m compileall -q $(git apply --numstat --exclude='tests/*' /tmp/wingtip-patches/*.patch 2>/dev/null | awk '{print $3}' | grep '\.py$' | sort -u) \
-    && rm -rf /tmp/wingtip-patches
+    && .venv/bin/python -m compileall -q -j 2 -x '/node-|/node_modules/' gateway hermes_cli agent tools plugins cron providers *.py \
+    && .venv/bin/python - </tmp/index_platforms.py \
+    && rm -rf /tmp/wingtip-patches /tmp/index_platforms.py
 
 # The WhatsApp Web (Baileys) bridge is not offered under multiplexing (its 0.23.5 patches 0041/0054/0055 are parked
 # in ../patches-deferred); WhatsApp Business (Cloud API, shared webhook listener) stays, wired by patch 0061. So no

@@ -1,0 +1,28 @@
+From 6d1a3206da7aee63c6d8a2d1cc9659abef428171 Mon Sep 17 00:00:00 2001
+From: Jackson <jackgraziano@gmail.com>
+Date: Mon, 14 Dec 2026 12:53:51 -0300
+Subject: [PATCH 73/74] wingtip: leave bundled adapters lazy during the late
+ plugin check
+
+---
+ gateway/run_platform_reconcile.py | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/gateway/run_platform_reconcile.py b/gateway/run_platform_reconcile.py
+index 8f407d4c3e..718512f8fb 100644
+--- a/gateway/run_platform_reconcile.py
++++ b/gateway/run_platform_reconcile.py
+@@ -413,8 +413,11 @@ class GatewayPlatformReconcileMixin:
+         from gateway.platform_registry import platform_registry
+         bundled, _aliases = Platform._bundled_plugin_platforms()
+         configured = {platform.value for platform in (getattr(getattr(self, "config", None), "platforms", None) or {})}
+-        return any(entry.name not in configured and entry.name not in bundled
+-                   for entry in platform_registry.plugin_entries())
++        # The full plugin_entries() resolves even bundled adapters that this check
++        # immediately excludes. Preserve discovery of late third-party platforms.
++        candidates = platform_registry.configured_entries(lambda name: name not in bundled)
++        return any(entry.source == "plugin" and entry.name not in configured and entry.name not in bundled
++                   for entry in candidates)
+ 
+     async def _reconcile_primary_platforms_if_changed(self, reason: str = "watcher") -> None:
+         """Watcher tick: rebuild the launch profile's changed platforms when its config/.env changed."""
